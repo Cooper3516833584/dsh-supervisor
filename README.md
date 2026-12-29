@@ -26,3 +26,9 @@ $dsh-supervisor 修复订单列表刷新后页码丢失的问题，补充回归�
 技能按需运行，无需后台服务或系统计划任务。任务内容会交给配置的模型服务处理。会话记录按 Codex 线程 ID 在本机明文保存，删除聊天后仍会保留。
 
 [模型与 API 配置](references/configuration.md) · [分步与并行](references/plan.md) · [问答与恢复](references/interaction.md) · [历史回查](references/history.md)
+
+## 节省主控用量
+
+`send RUN ID --wait` 合并派发与首次等待。`supervise RUN` 只返回新增的可见推理和关键事件，`cot RUN ID` 保留全量读取。`review` 合并验收与简报，`summary` 回看阶段结论。`metrics` 和 `export` 提供本地统计与运行记录。实际额度变化取决于任务和宿主。
+
+[隔离工作区与交付](references/workspace.md) · [检查与基线配置](references/plan.md)

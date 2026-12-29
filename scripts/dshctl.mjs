@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { routing, json, read, save, need, lines, send, listen, launch } from './util.mjs'
+import { overview, audit, summary } from './audit.mjs'
+import { prepareWorkspace, staged } from './workspace.mjs'
 import { Dsh } from './runtime.mjs'
 import { history, recall, allocate } from './history.mjs'
 import { Supervisor } from './supervisor.mjs'
@@ -27,14 +29,16 @@ async function serve(dir) {
     socket.setTimeout(10000, () => socket.destroy())
     lines(socket, req => {
       need(!used && req.token === token && !closing, 'Invalid connection')
+      need(!req.thread || ['local',req.thread].includes(sup.db.archive.thread),'Wrong Codex thread')
       used = true
       socket.setTimeout(0)
       if (req.op === 'close') closing = true
-      sup.command(req.op,req.id,req.arg,req.input).then(data => {
+      sup.command(req.op,req.id,req.arg,req.input,()=>socket.destroyed).then(data => {
         socket.end(JSON.stringify({data})+'\n')
         if (req.op === 'close') server.close()
       }).catch(e => {
         if (req.op === 'close') closing = false
+        audit(dir,'command_error',{command:req.op,code:e.code||'REJECTED'})
         socket.end(JSON.stringify({error:e.message})+'\n')
       })
     },() => socket.destroy())
@@ -45,7 +49,7 @@ async function serve(dir) {
 function call(dir, req) {
   const { address,token } = json(path.join(dir,'endpoint.json'))
   return new Promise((resolve,reject) => {
-    const socket = net.createConnection(address, () => send(socket,{...req,token}))
+    const socket = net.createConnection(address, () => send(socket,{...req,token,thread:process.env.CODEX_THREAD_ID||process.env.CODEX_SESSION_ID}))
     socket.on('error',reject)
     socket.on('close',() => reject(Error('Disconnected')))
     lines(socket,r => r.error ? reject(Error(r.error)) : resolve(r.data),reject)
@@ -70,14 +74,40 @@ async function doctor() {
   }
 }
 async function main([op,root,id,arg,file]) {
-  if (op === 'allocate') return allocate()
+  if (op === 'allocate') {
+    try { return allocate() }
+    catch (e) {
+      if (['EACCES','EPERM'].includes(e.code)) throw Error(e.code+': choose an authorized private DSH_HISTORY_DIR outside the work tree for all commands or use the same authorized host context')
+      throw e
+    }
+  }
+  if (op === 'preflight') {
+    const route=routing()
+    const info={platform:process.platform,model:route.model,provider:route.provider,api:route.api,
+      history:process.env.DSH_HISTORY_DIR||'default',inference:'untested'}
+    const sdk=path.join(process.env.DSH_HOME || path.join(os.homedir(),'.dsh'),'profiles','sdk')
+    try {
+      const config=path.join(sdk,'cordis.yml')
+      if (fs.existsSync(config)) fs.closeSync(fs.openSync(config,'r+'))
+      else if (fs.existsSync(sdk)) fs.accessSync(sdk,fs.constants.W_OK)
+      else info.sdkProfile='not-created'
+    } catch(e) { info.sdkProfile=e.code }
+    if (!root) return info
+    const dir=fs.realpathSync(root)
+    const probe=path.join(dir,'.probe-'+randomUUID())
+    fs.writeFileSync(probe,'',{flag:'wx',mode:0o600})
+    fs.unlinkSync(probe)
+    if (!fs.existsSync(path.join(dir,'endpoint.json'))) return {...info,writable:true,endpoint:false}
+    const status=await call(dir,{op:'status'})
+    return {...info,writable:true,endpoint:true,ready:status.ready}
+  }
   if (op === 'recall') return recall(root,id)
   if (op === 'history') return history(root,id)
   if (op === 'simple') {
     need(root && id && arg,'simple RUN REPO BRIEF.md [--read-only | write-path ...]')
     const repo = fs.realpathSync(id)
     const brief = read(arg)
-    need(brief.trim() && (!fs.existsSync(root) || !fs.readdirSync(root).length), 'Use a new directory and nonempty Markdown')
+    need(brief.trim() && (!fs.existsSync(root) || fs.readdirSync(root).every(x=>x==='workspace.json')), 'Use a new directory and nonempty Markdown')
     const paths = process.argv.slice(6)
     need(!paths.includes('--read-only') || paths.length === 1,'Do not combine --read-only and paths')
     const writes = paths[0] === '--read-only' ? [] : paths.length ? paths : ['**']
@@ -86,15 +116,31 @@ async function main([op,root,id,arg,file]) {
     fs.writeFileSync(path.resolve(root,'S1.md'),brief)
     return { dir:fs.realpathSync(root), phase:'S1', writes, manual:true }
   }
-  if (!op || op === '--help') return 'allocate | history [RUN [ID]] | recall RUN_UUID ID | simple RUN REPO BRIEF.md [--read-only | write-path ...] | doctor | serve RUN | status/watch/close RUN [seconds] | send/cot/cancel/report/verify/resume RUN ID [turn] | accept RUN ID EVIDENCE | steer RUN ID TURN FILE | answer/repair/reply/reject/reconcile RUN ID FILE'
+  if (!op || op === '--help') return 'preflight [RUN] | inventory RUN SOURCE POLICY | prepare RUN SOURCE WORK POLICY | diff RUN | deliver RUN TARGET | baseline/review/summary RUN ID | supervise RUN [seconds] | delta RUN ID [byteOffset] | metrics/export RUN [ROLLOUT] | allocate | history [RUN [ID]] | recall RUN_UUID ID | simple RUN REPO BRIEF.md [--read-only | write-path ...] | doctor | serve RUN | status/watch/close RUN [seconds] | send RUN ID [--wait] | cot/cancel/report/verify/resume RUN ID [turn] | accept RUN ID EVIDENCE [NOTE] | steer RUN ID TURN FILE | answer/repair/reply/reject/reconcile RUN ID FILE'
   if (op === 'doctor') return doctor()
   need(root,'Missing RUN or unsupported command. Use --help')
   const dir = fs.realpathSync(root)
   if (op === 'serve') return serve(dir)
-  const dataFile = op === 'steer' ? file : ['repair','reply','reject','answer','reconcile'].includes(op) ? arg : null
+  if (op === 'metrics' || op === 'export') return overview(dir,id,op==='export')
+  if (op === 'summary') return summary(dir,id)
+  if (op === 'inventory') return prepareWorkspace(dir,id,null,arg,true)
+  if (op === 'prepare') return prepareWorkspace(dir,id,arg,file)
+  if (op === 'diff' || op === 'deliver') {
+    need(op==='diff' || id,'Missing delivery destination')
+    return staged(dir,op==='deliver' ? id : null)
+  }
+  const dataFile = ['steer','accept'].includes(op) ? file : ['repair','reply','reject','answer','reconcile'].includes(op) ? arg : null
   const input = dataFile ? read(dataFile === '-' ? 0 : path.resolve(dataFile)) : undefined
-  try { return await call(dir,{ op,id,arg,input }) }
+  try {
+    const receipt=await call(dir,{op,id,arg,input})
+    if (['send','reply','answer','repair','steer'].includes(op) && process.argv.at(-1)==='--wait') {
+      try { return {receipt,...await call(dir,{op:'supervise'})} }
+      catch (e) { return {receipt,watchError:e.message,next:'status'} }
+    }
+    return receipt
+  }
   catch(e) {
+    if (['EACCES','EPERM'].includes(e.code)) throw Error(e.code+': run the client in the same authorized user context as serve. Check preflight RUN before retrying')
     if (op === 'cot' && ['ENOENT','ECONNREFUSED','EPIPE'].includes(e.code)) return history(dir,id,true)
     throw e
   }

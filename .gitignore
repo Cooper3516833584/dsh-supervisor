@@ -1,0 +1,15 @@
+# Local development files, if copied into this repository
+/.local/
+/verification/
+/dsh-supervisor-design.md
+/dsh-supervisor.zip
+
+# Local configuration, dependencies and logs
+.env
+.env.*
+!.env.example
+node_modules/
+__pycache__/
+*.log
+.DS_Store
+Thumbs.db

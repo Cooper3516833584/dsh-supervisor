@@ -36,3 +36,9 @@
 deepseek-messages 走 dsh 的 DeepSeek Messages 适配器，需提供兼容服务根地址，运行时会拼接 /v1/messages。其他自定义协议走内置 llm-pi-ai。自定义服务不会复用桌面账号登录。请用 DSH_BASE_URL，控制器会移除子进程继承的 DEEPSEEK_BASE_URL，避免误改官方端点。模型能否提供可见推理取决于服务与适配器。
 
 `ctl doctor` 用临时空配置做握手，不会向模型发送任务。真实服务要通过实际运行检验。
+
+## Windows 与权限
+
+`ctl preflight` 查看路由并试开已有 SDK 配置检查访问权限，不写入配置。sdkProfile 返回 EPERM 或 EACCES 时从宿主获授权的同一上下文运行。`ctl preflight RUN` 实测 RUN 写入能力，有 endpoint 时也验证管道连接。doctor 用独立配置，不能证明真实用户的 .dsh 配置、登录、网络或外发权限可用。首次派发前根据材料和服务确认必要授权。EPERM 时先区分历史目录、SDK 配置与客户端管道。主控服务、命令和归档使用同一已获授权身份；受限客户端不一定能访问另一身份启动的命名管道。
+
+默认历史目录不可写时，在所有命令环境中指定获授权的、工作树外私有 `DSH_HISTORY_DIR`，按线程 ID 和运行 UUID 保存。回查时沿用相同路径。无需改变系统 ACL 或添加计划任务。实际 SDK 配置需要宿主授权时遵循宿主流程。首次管道访问失败后用 preflight 与 status 核实投递状态，避免重复发送。

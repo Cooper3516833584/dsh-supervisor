@@ -2,9 +2,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { audit, summary } from './audit.mjs'
 import { archive, manifest, prepare, checkpoint, readRecord } from './history.mjs'
 import { Dsh } from './runtime.mjs'
-import { validate, conflict, snapshot, fingerprint, verify } from './checks.mjs'
+import { validate, conflict, snapshot, fingerprint, verify, baseline, checkBaseline } from './checks.mjs'
 import { routing, json, need, read, save, scripts } from './util.mjs'
 
 const busy = s => ['STARTING','RUNNING','STOPPING','CHECKING'].includes(s.status)
@@ -24,7 +25,7 @@ export class Supervisor {
       this.db = json(this.stateFile)
       need(this.db.signature === signature, 'Plan or model changed. Restore the original run configuration.')
       for (const s of Object.values(this.db.states)) {
-        if (busy(s)) s.status = s.status === 'CHECKING' ? 'REVIEW' : 'UNKNOWN'
+        if (busy(s)) s.status = s.status === 'CHECKING' ? (s.dispatch ? 'REVIEW' : 'PENDING') : 'UNKNOWN'
         if (s.dispatch && !s.record) s.streamGap = true
       }
     } else {
@@ -45,12 +46,21 @@ export class Supervisor {
     }
     for (const p of this.phases) this.reset(p)
     this.persist()
+    this.log(null,'serve')
   }
   reset(p) {
     const s = this.state(p)
     const {reasoning,streamGap} = live(s) ? readRecord(this.db,s) : {}
     if (streamGap) s.streamGap = true
-    this.memory.set(p.id,{ cot:reasoning || '', admitted:new Set(), count:0, alerts:[], last:Date.now() })
+    const cot = reasoning || ''
+    const cp = s.readCursor
+    let consumed = 0
+    if (live(s) && cp) {
+      const prefix = Buffer.from(cot).subarray(0,cp.bytes)
+      if (prefix.length === cp.bytes && fingerprint(prefix.toString()) === cp.digest) consumed = prefix.toString().length
+      else s.streamGap = true
+    }
+    this.memory.set(p.id,{ cot, consumed, admitted:new Set(), count:0, alerts:[], last:Date.now(), due:0 })
   }
   state(p) { return this.db.states[p.id] }
   persist() {
@@ -60,9 +70,10 @@ export class Supervisor {
   mark(p, status, fields = {}) {
     Object.assign(this.state(p),fields,{ status })
     this.persist()
-    fs.appendFileSync(path.join(this.dir,'events.jsonl'), JSON.stringify({
-      at:new Date().toISOString(), phase:p.id, status, repairs:this.state(p).repairs
-    }) + '\n')
+    this.log(p,'state',{status,repairs:this.state(p).repairs,evidence:fields.evidence})
+  }
+  log(p,event,fields) {
+    audit(this.dir,event,{phase:p?.id,...fields})
   }
   ready(p) {
     const active = this.phases.filter(x => live(this.state(x)))
@@ -91,20 +102,30 @@ export class Supervisor {
     } else if (type === 'writeError') {
       s.streamGap = true
       m.alerts.push('record_write_error')
+    } else if (['request','answered','cancelled'].includes(type)) {
+      this.log(p,type,{method:m.dsh?.questions.get(value)?.method})
+      if (type === 'cancelled') m.alerts.push('question_expired')
     } else if (type === 'event') {
       const { type:kind, data } = value
       if (kind === 'turn/start') { s.turn = data.turn; m.end = null; m.report = '' }
       if (kind === 'step/start') { s.step = data.step; m.report = '' }
-      if (kind === 'assistant/message') m.report = data.message.content.filter(c => c.type === 'text').map(c => c.text).join('')
+      if (kind === 'assistant/message') {
+        m.report = data.message.content.filter(c => c.type === 'text').map(c => c.text).join('')
+        this.log(p,'model',{step:s.step})
+      }
+      if (kind === 'tool/call') this.log(p,'tool')
       if (kind === 'user/message') {
         m.admitted.add(data.id)
-        if (m.steer === data.id) m.alerts.push('steer_admitted')
+        if (m.steer === data.id) {
+          m.alerts.push('steer_admitted')
+          this.log(p,'steer_admitted')
+        }
       }
       if (kind === 'turn/end') m.end = data.reason
     } else if (type === 'disconnect' && busy(s)) {
       this.mark(p,'UNKNOWN',{ error:value })
       m.alerts.push('disconnect')
-    } else if (type === 'cancelled') m.alerts.push('question_expired')
+    }
   }
   async release(lane) {
     const slot = this.slots.get(lane)
@@ -150,7 +171,9 @@ export class Supervisor {
     need(body,'Missing Markdown')
     if (isNew) {
       this.reset(p)
-      save(path.join(this.dir,p.id+'.baseline.json'),snapshot(p.cwd))
+      const files = snapshot(p.cwd,p.transient)
+      checkBaseline(this.dir,this.plan,p,files)
+      save(path.join(this.dir,p.id+'.baseline.json'),files)
     }
     const previous = s.status
     this.mark(p,'STARTING',{ error:undefined })
@@ -164,9 +187,11 @@ export class Supervisor {
       '# ' + p.id + ' · ' + (isNew ? '任务书' : '返修 ' + s.repairs) + ' · ' + mid,
       body, '允许修改的相对路径：' + JSON.stringify(p.writes),
       '验收要求：' + JSON.stringify(p.acceptance || []),
-      '自检命令（参数数组）：' + JSON.stringify(p.checks.map(k => this.plan.checks[k].argv)),
+      '自检命令（参数数组）：' + JSON.stringify((p.selfChecks || []).map(k => this.plan.selfChecks[k].argv)),
       read(path.join(scripts,'../assets/instructions.md'))].join('\n\n')
     save(path.join(this.dir,mid+'.dispatch.json'),{ op,phase:p.id,text })
+    this.log(p,op,{dispatch:mid})
+    m.terminal = undefined
     m.end = null
     m.steer = null
     m.report = ''
@@ -206,52 +231,95 @@ export class Supervisor {
       file:s.record ? path.join(this.db.archive.folder,s.record+'.txt') : undefined,
       reasoning:m.cot || null, streamGap:s.streamGap, steerAdmitted:m.steer ? m.admitted.has(m.steer) : undefined }
   }
-  async watch(seconds = 100) {
+  // A replay is stateless. Only the shared watch/supervise consumer advances the cursor.
+  delta(p, offset) {
+    const s = this.state(p), m = this.memory.get(p.id)
+    const from = offset == null ? Buffer.byteLength(m.cot.slice(0,m.consumed)) : Number(offset)
+    const data = Buffer.from(m.cot)
+    need(Number.isSafeInteger(from) && from >= 0 && from <= data.length &&
+      (from === data.length || (data[from] & 192) !== 128),'Expected a UTF-8 byte boundary')
+    return {id:p.id,dispatchId:s.dispatch,turn:s.turn,step:s.step,status:s.status,
+      from,cursor:data.length,newBytes:data.length-from,streamGap:s.streamGap,
+      steerAdmitted:m.steer ? m.admitted.has(m.steer) : undefined,
+      reasoning:data.subarray(from).toString() || null}
+  }
+  async watch(seconds = 100, detailed = false, disconnected = () => false) {
     const until = Date.now()+Number(seconds)*1000
-    need(Number.isFinite(until),'Invalid wait time')
+    need(Number.isFinite(until) && Number(seconds)>=0,'Invalid wait time')
     for (;;) {
+      if (disconnected()) return
       const events = []
-      let running = false
+      let running = false, dirty = false
       for (const p of this.phases) {
         const s = this.state(p), m = this.memory.get(p.id)
         if (!live(s)) continue
-        const pending = [...(m.dsh?.questions.values() || [])].filter(q => !m.notified?.has(q.key))
+        const questions = [...(m.dsh?.questions.values() || [])]
+        const pending = questions.filter(q => !m.notified?.has(q.key))
+        const terminal = !busy(s)
+        if (!terminal) running = true
+        const fresh = terminal && m.terminal !== s.status
+        const alerts = m.alerts.splice(0)
+        const due = m.cot.length > m.consumed && (terminal || pending.length ||
+          (!questions.length && (Date.now() >= m.due || alerts.includes('steer_admitted'))))
+        const stalled = !terminal && !questions.length && Date.now()-m.last>120000 && m.last!==m.stalled
+        if (!pending.length && !alerts.length && !due && !fresh && !stalled) continue
+        const event = {id:p.id,status:s.status,turn:s.turn,step:s.step,streamGap:s.streamGap}
         if (pending.length) {
           m.notified ??= new Set()
           for (const q of pending) m.notified.add(q.key)
-          events.push({ id:p.id, requests:pending })
+          event.requests = pending
         }
-        if (m.alerts.length) events.push({ id:p.id, events:m.alerts.splice(0), status:s.status, reason:s.reason })
-        if (!busy(s)) continue
-        running = true
-        if (m.dsh?.questions.size) continue
-        if (Date.now() >= m.due && m.cot.length !== m.readLength) {
-          events.push(this.cot(p))
-          m.readLength = m.cot.length
+        if (alerts.length) event.events = alerts
+        if (stalled) { m.stalled=m.last; event.event='no_activity_120s' }
+        if (due) {
+          Object.assign(event,this.delta(p))
+          m.consumed = m.cot.length
+          s.readCursor = {bytes:event.cursor,digest:fingerprint(m.cot)}
+          dirty = true
           m.due = Date.now() + (++m.count >= 2 ? 90000 : 45000)
         }
-        if (Date.now() - m.last > 120000 && m.last !== m.stalled) {
-          m.stalled = m.last
-          events.push({ id:p.id, event:'no_activity_120s' })
+        if (terminal) {
+          m.terminal = s.status
+          Object.assign(event,{reason:s.reason,error:s.error,evidence:s.evidence,repairs:s.repairs})
+          if (detailed && s.status==='REVIEW') event.result=json(path.join(this.dir,s.dispatch+'.result.json'))
         }
+        events.push(event)
       }
-      if (events.length || !running || Date.now() >= until) return { events, running }
+      if (dirty) save(this.stateFile,this.db)
+      if (events.length || !running || Date.now() >= until) {
+        this.log(null,'watch',{count:events.length,bytes:events.reduce((n,e)=>n+(e.newBytes||0),0)})
+        const state = !events.length && !running && detailed ? this.status() : null
+        return { events, running, ...(state && {ready:state.ready,done:state.done,
+          active:state.phases.filter(p=>!['PENDING','PASSED'].includes(p.status)).map(({id,status})=>({id,status}))}) }
+      }
       await sleep(200)
     }
   }
 
-  async command(op, id, arg, input) {
+  async command(op, id, arg, input, disconnected) {
     if (op === 'status') return this.status()
-    if (op === 'watch') return this.watch(id)
+    if (op === 'watch' || op === 'supervise') return this.watch(id,op==='supervise',disconnected)
+    if (op === 'summary') return summary(this.dir,id)
     if (op === 'close') {
       need(!this.phases.some(x => busy(this.state(x))), 'Still running')
       await Promise.all([...this.slots.keys()].map(l => this.release(l)))
-      return { closed:true }
+      this.log(null,'close')
+      return { closed:true,page:path.join(this.db.archive.folder,'index.md') }
     }
     const p = this.phases.find(x => x.id === id)
     need(p,'Unknown phase')
     const s = this.state(p), m = this.memory.get(id)
     if (['send','repair','reply'].includes(op)) return this.dispatch(p,op,input)
+    if (op === 'baseline') {
+      need(this.ready(p),'Baseline requires a ready, unsent phase')
+      this.mark(p,'CHECKING')
+      try { return await baseline(this.dir,this.plan,p) }
+      finally { this.mark(p,'PENDING') }
+    }
+    if (op === 'delta') {
+      need(live(s),'Use recall RUN_UUID ID for a previous phase')
+      return this.delta(p,arg)
+    }
     if (op === 'cot') {
       need(live(s),'Use recall RUN_UUID ID for a previous phase')
       return this.cot(p)
@@ -275,6 +343,8 @@ export class Supervisor {
       const result = await m.dsh.control(op,{ turn:s.turn, text:input })
       if (op === 'steer') {
         m.steer = result.messageId
+        this.log(p,'steer',{turn:s.turn})
+        if (m.admitted.has(m.steer)) this.log(p,'steer_admitted')
         m.count = 0
         m.due = Date.now()+15000
         return { queued:m.steer, admitted:m.admitted.has(m.steer) }
@@ -285,6 +355,7 @@ export class Supervisor {
     if (op === 'resume') {
       need(s.status === 'UNKNOWN' && (!this.slots.has(p.lane) || this.slots.get(p.lane).dsh.dead),'Restart controller or wait for disconnection first')
       need(this.db.sessions['lane:'+p.lane] === s.sid && s.sid,'No acknowledged session, inspect manually')
+      this.log(p,'resume')
       this.mark(p,'STARTING')
       try {
         const dsh = await this.session(p)
@@ -303,18 +374,19 @@ export class Supervisor {
       this.mark(p,'REVIEW',{ reason:'reconciled',error:undefined })
       return { verifyRequired:true }
     }
-    if (op === 'verify') {
+    if (op === 'verify' || op === 'review') {
       need(['REVIEW','TAKEOVER','VERIFIED'].includes(s.status),'Not ready for verification')
       const previous = s.status
       this.mark(p,'CHECKING')
       try {
-        const result = await verify(this.plan,p,json(path.join(this.dir,id+'.baseline.json')))
+        const result = await verify(this.plan,p,json(path.join(this.dir,id+'.baseline.json')),this.dir)
         const evidence = randomUUID()
         const ok = result.ok && (s.takeover || ['completed','reconciled'].includes(s.reason))
         const record = { ...result, ok, evidence, id, dispatch:s.dispatch, repairs:s.repairs, reason:s.reason }
         save(path.join(this.dir,evidence+'.evidence.json'),record)
         this.mark(p,ok ? 'VERIFIED' : (s.takeover || s.repairs >= 3) ? 'TAKEOVER' : 'NEEDS_FIX',
           { evidence, verdict:ok, takeover:s.takeover || (!ok && s.repairs >= 3) })
+        if (op==='review') return summary(this.dir,id)
         return { ...record, status:s.status }
       } catch(e) { this.mark(p,previous); throw e }
     }
@@ -330,8 +402,11 @@ export class Supervisor {
       need(s.status === 'VERIFIED' && arg && s.evidence === arg,'Expected latest successful evidence ID')
       const result = json(path.join(this.dir,arg+'.evidence.json'))
       need(result.id === id && result.dispatch === s.dispatch && result.ok &&
-        result.fingerprint === fingerprint(snapshot(p.cwd)),'Workspace changed. Run verify again')
-      this.mark(p,'PASSED')
+        result.fingerprint === fingerprint(snapshot(p.cwd,p.transient)),'Workspace changed. Run verify again')
+      need(!result.coverage?.uncovered.length || input?.trim(),'Provide manual test evidence in an accept note for uncovered tests')
+      if (input?.trim()) save(path.join(this.dir,id+'.handoff.json'),{note:input.trim()})
+      this.mark(p,'PASSED',{acceptedAt:Date.now()})
+      save(path.join(this.dir,id+'.summary.json'),summary(this.dir,id))
       this.reset(p)
       return this.status()
     }
