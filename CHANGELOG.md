@@ -1,0 +1,30 @@
+# 2.3.0
+
+- Collect public progress, final report and check evidence on the initiating MCP request. Surface questions and interruptions immediately. Keep disconnected delivery recoverable.
+- Combine dispatch with planning and decisions. Separate workspace leases from session context. Carry evidence and remaining repair budget across approved scope transfers.
+- Isolate pytest from project basetemp settings, adapt deadlines, retain safe timeout changes, report drift and match passing JUnit modules. Queue independent rechecks.
+- Support optional endpoint-bound Windows credentials outside the package. Preserve the default official Flash route.
+
+# 2.2.0
+
+- Acknowledge queued discovery and initial dispatch before filesystem preparation. Detect copy activity, bound scan time and size, and expose scan progress.
+- Move all workspace hashing to cancellable worker threads. Verify untracked runtime assets with metadata and retain content checks on tracked files, code and explicit targets.
+- Avoid duplicate scans when no checks run. Accept the initial zero event cursor. Preserve recovery and repair boundaries on infrastructure failures.
+- Ship dist/snapshot-worker.mjs alongside server.js. Upgrade the complete package.
+
+# 2.1.0
+
+- Isolate pytest directories, preflight writes, retry recognized temp setup errors once and report diagnostic guidance.
+- Steer on sandbox pytest temp denials and interrupt repeated diagnosis for reconciliation.
+- Batch short inventories, inline compact reports, extend Codex waits and record wait counts and phase timings.
+- Bind host identity from environment or MCP metadata with an explicit fallback. Keep v2.0 histories and review gates.
+- Load English instructions on demand and retain detailed milestone plans.
+
+# 2.0.0
+
+- Replace ad hoc CLI supervision with a bundled stdio MCP plugin, twelve tools and on-demand local workers.
+- Separate read-only inventory from implementation planning. Require scoped English briefs and explicit review decisions.
+- Use public assistant text and milestone events, including native nested tool result IDs. Keep prior archives read-only.
+- Add SQLite delivery tracking, independent structured checks, recoverable sessions, isolated lanes and three confirmed repairs per phase.
+- Add a local Codex callback adapter with standard long waits when unavailable. No service installation or scheduled tasks.
+- The legacy root skill and dshctl CLI are retired. Use the installation and migration instructions in README.md.

@@ -1,0 +1,1019 @@
+import { legacy } from './legacy.js'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { Events, live } from './events.js'
+import { Store, uid, valid, page, type Obj } from './storage.js'
+import { Dsh } from './dsh/runtime.mjs'
+import { need, json, save, routing } from './dsh/util.mjs'
+import { discovery, phaseState, planFor, prompt, brief } from './plan.js'
+import {
+  snapshot,
+  changes,
+  conflict,
+  fingerprint,
+  verify,
+  within,
+  baseline,
+  checkBaseline,
+  checkTimeout,
+} from './checks.mjs'
+import { spawnSync } from 'node:child_process'
+
+const guidance: Record<string, string> = {
+  PYTEST_TEMP_DENIED:
+    'Isolated pytest temp access denied. Check runner access and retry dsh_review with fixtures intact.',
+  TEMP_PREFLIGHT: 'Check write access to supervisor history, then retry dsh_review.',
+  CHECK_TIMEOUT: 'Check runtime limits and rerun dsh_review with a suitable timeout.',
+  RUNNER_START: 'Check the executable path and working directory, then rerun dsh_review.',
+  TEST_SETUP_OR_REPORT:
+    'Inspect the failing setup or missing report in evidence. Preserve fixtures and resolve the cause before rechecking.',
+  NO_TESTS: 'Check test selection and executable. Require positive test collection.',
+  PASS_PATTERN: 'Inspect the required output pattern and runner output before rechecking.',
+  RUNNER_EXIT: 'Inspect the runner exit and evidence before rechecking.',
+  INCOMPLETE_RETRY:
+    'The retry lost coverage. Restore test selection and investigate skipped cases before rechecking.',
+}
+const confirmed = (p: Obj) => p.state === 'ACCEPTED'
+const successor = (r: Obj, p: Obj): Obj => {
+  while (p.state === 'SUPERSEDED') p = r.phases[p.successor]
+  return p
+}
+const resolved = (r: Obj, p: Obj) => confirmed(successor(r, p))
+const held = (p: Obj) =>
+  (p.state === 'READY' && !!p.transferPending) ||
+  !['READY', 'ACCEPTED', 'CANCELLED', 'SUPERSEDED'].includes(p.state)
+const join = path.join
+export class Engine extends Events {
+  factory: any = (...args: any[]) => Reflect.construct(Dsh, args)
+  busy = false
+  route = routing()
+  spec(r: Obj, p: Obj): Obj {
+    return p.id === 'DISCOVERY'
+      ? { ...discovery, cwd: r.workspace }
+      : r.plan.phases.find((s: Obj) => s.id === p.id)
+  }
+  status(r: Obj) {
+    return {
+      runId: r.id,
+      mode: r.mode,
+      revision: r.rev,
+      model: r.model,
+      provider: r.provider,
+      state: r.closed
+        ? 'DONE'
+        : r.degraded
+          ? 'DEGRADED'
+          : r.discovery && !confirmed(r.discovery)
+            ? 'DISCOVERY'
+            : !r.plan
+              ? 'PLANNING'
+              : Object.values<Obj>(r.phases).every((p) => resolved(r, p))
+                ? 'FINAL_REVIEW'
+                : 'IMPLEMENTATION',
+      phases: this.phases(r).map((p) => ({
+        id: p.id,
+        state: p.state,
+        repairs: p.repairs,
+        successor: p.successor,
+        inheritedFrom: p.inheritedFrom,
+        turn: p.turn,
+        sessionId: p.sid,
+        dispatchId: p.dispatch,
+        steer: p.steer && { id: p.steer, admitted: p.steer === p.admitted },
+        reportId: p.report || p.pendingReport,
+        evidenceId: p.evidence,
+        error: p.failure,
+        scan: p.scan,
+        questions: [...(this.slots.get(p.sid)?.dsh.questions.keys() || [])],
+        progressAvailable: !!p.lastHash,
+      })),
+      ready: this.phases(r)
+        .filter((p) => p.id !== 'DISCOVERY' && this.ready(r, p))
+        .map((p) => p.id),
+    }
+  }
+  ready(r: Obj, p: Obj) {
+    if (r.closed || r.degraded || p.state !== 'READY') return false
+    const spec = this.spec(r, p)
+    if (!spec.after.every((id: string) => resolved(r, r.phases[id]))) return false
+    let total = 0
+    for (const run of this.runs.values())
+      for (const other of this.phases(run).filter(held)) {
+        if (other === p) continue
+        total++
+        if (
+          conflict(
+            { ...this.spec(run, other), lane: run.id + ':' + this.spec(run, other).lane },
+            { ...spec, lane: r.id + ':' + spec.lane },
+          )
+        )
+          return false
+      }
+    return total < 4 && this.phases(r).filter((q) => q !== p && held(q)).length < r.maxParallel
+  }
+  async begin(a: Obj) {
+    const workspace = fs.realpathSync(a.workspace)
+    const roots = [workspace, ...(a.workspaces || []).map((v: string) => fs.realpathSync(v))]
+    const root = fs.realpathSync(this.store.root)
+    const legacyData = a.legacyRunDir ? legacy(a.legacyRunDir, this.ctx.thread) : undefined
+    const sdkHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+    const profile = path.join(sdkHome, 'profiles', 'sdk')
+    for (const file of [profile, path.join(profile, 'cordis.yml')]) {
+      try {
+        fs.accessSync(file, fs.constants.R_OK)
+      } catch (e: any) {
+        if (e.code !== 'ENOENT') throw Error('SDK profile not readable: ' + e.code)
+      }
+    }
+    for (const w of roots)
+      need(
+        fs.statSync(w).isDirectory() && !within(w, root) && !within(root, w),
+        'Use a workspace separate from history',
+      )
+    need(a.goal?.trim(), 'Specify a goal')
+    const id = uid(),
+      dir = join(root, id),
+      complex = a.complexity !== 'simple'
+    const maxParallel = a.maxParallel ?? this.ctx.config.execution?.maxParallel ?? 4
+    need(
+      Number.isInteger(maxParallel) && maxParallel > 0 && maxParallel <= 4,
+      'maxParallel must be 1..4',
+    )
+    const discover = a.discovery === 'required' || (complex && a.discovery !== 'skip')
+    if (complex && !discover) need(a.knownFacts?.trim(), 'Supply verified facts to skip discovery')
+    const r: Obj = {
+      id,
+      dir,
+      workspace,
+      roots,
+      goal: a.goal,
+      complex,
+      maxParallel,
+      rev: 0,
+      phases: {},
+      sessions: {},
+      created: Date.now(),
+      mode: 'long_wait',
+      model: this.route.model,
+      provider: this.route.provider,
+      routeKey: fingerprint(this.route),
+    }
+    if (discover) r.discovery = phaseState(discovery)
+    const desired = a.notificationMode || this.ctx.config.notifications?.mode || 'auto'
+    r.completion = desired !== 'long_wait'
+    if (desired === 'auto' || desired === 'completion') r.mode = 'completion'
+    else if (desired === 'manual') r.mode = 'manual'
+    else if (
+      !['long_wait'].includes(desired) &&
+      process.env.CODEX_THREAD_ID &&
+      this.ctx.thread === process.env.CODEX_THREAD_ID
+    ) {
+      try {
+        await this.callback({ threadId: this.ctx.thread, check: true }, { timeoutMs: 4000 })
+        r.mode = 'callback'
+      } catch {
+        r.mode = 'completion'
+        r.fallback = 'Local Codex proxy unavailable. Collect on the dispatch call.'
+      }
+    }
+    if (desired === 'callback' && r.mode === 'long_wait') r.mode = 'completion'
+    fs.mkdirSync(dir, { mode: 0o700 })
+    if (legacyData) r.legacyId = this.store.put(r, undefined, 'legacy', legacyData)
+    this.runs.set(id, r)
+    this.emit(r, undefined, 'created', {}, false)
+    return {
+      ...this.status(r),
+      fresh: true,
+      collectOnDispatch: r.mode === 'completion' && Number(process.env.DSH_COLLECT_SEC) > 0,
+      legacyArtifactId: r.legacyId,
+      fallback: r.fallback,
+      capabilities: {
+        questions: true,
+        steer: true,
+        progress: 'public',
+        sdk: 'checked on first dispatch',
+      },
+    }
+  }
+  plan(r: Obj, a: Obj) {
+    need(!r.discovery || confirmed(r.discovery), 'Review and accept discovery before planning')
+    const draft = a.plan ?? r.draft
+    if (a.action === 'create_draft' || a.action === 'put_phase') {
+      if (a.action === 'create_draft')
+        r.draft = structuredClone(draft || { requirements: [], phases: [] })
+      else {
+        need(r.draft && a.phase?.id, 'Create a draft and provide phase')
+        r.draft.phases = r.draft.phases.filter((p: Obj) => p.id !== a.phase.id).concat(a.phase)
+      }
+      this.store.save(r)
+      return { draft: r.draft.phases.map((p: Obj) => p.id) }
+    }
+    need(draft, 'Missing plan')
+    const plan = planFor(r, draft)
+    if (a.action === 'validate') return { valid: true }
+    need(!this.phases(r).some(live), 'Wait for active phases before revising the plan')
+    const phases = Object.fromEntries(
+      plan.phases.map((spec: Obj) => [spec.id, r.phases[spec.id] ?? phaseState(spec)]),
+    )
+    const artifact = this.store.put(r, undefined, 'plans', plan)
+    for (const spec of plan.phases)
+      if (!phases[spec.id].dispatch)
+        phases[spec.id].briefId = this.store.put(r, spec, 'briefs', spec.markdown)
+    Object.assign(r, { rev: r.rev + 1, plan, phases, planId: artifact, draft: undefined })
+    this.emit(r, undefined, 'planned', { revision: r.rev, artifact }, false)
+    return this.status(r)
+  }
+  async start(r: Obj, p: Obj, action: string, extra = '') {
+    const spec = this.spec(r, p)
+    if (action === 'resume') need(!this.slots.has(p.sid), 'Previous session still attached')
+    need(
+      !r.degraded &&
+        !Array.from(this.runs.values()).some(
+          (v) => v.degraded && v.routeKey === r.routeKey && !v.closed,
+        ),
+      'Route paused. Reconcile API recovery first.',
+    )
+    need(fingerprint(this.route) === r.routeKey, 'Route changed. Restore the original route to resume.')
+    const repair = action === 'repair'
+    if (repair) need(p.state === 'NEEDS_FIX' && p.repairs < 3, 'Repair not allowed')
+    if (action === 'dispatch' || action === 'discover')
+      need(this.ready(r, p), 'Phase blocked by dependency, state or workspace lease')
+    const body = p.id === 'DISCOVERY' ? p.discoveryBrief : spec.markdown
+    const text = prompt(
+      r,
+      spec,
+      body,
+      extra,
+      spec.after.map((id: string) => successor(r, r.phases[id]).handoff).filter(Boolean),
+    )
+    const original = p.state
+    delete p.pausedFrom
+    p.message = null
+    const dispatch = uid()
+    p.dispatch = dispatch
+    p.previous = original
+    p.failure = null
+    if (p.transferPending) need(p.repairs < 3, 'Repair limit reached')
+    if (p.baseline) return this.launch(r, p, spec, action, text, dispatch)
+    // A receipt only confirms a durable queue entry. Delivery remains a separate event.
+    p.state = 'PREPARING'
+    this.emit(r, p, 'preparing', { action }, false)
+    void this.prepare(r, p, spec, action, text, dispatch).catch((error) => {
+      if (p.dispatch !== dispatch || !['PREPARING', 'STARTING'].includes(p.state)) return
+      p.state = 'RECOVERY_REQUIRED'
+      p.failure = String(error.message || error).slice(0, 450)
+      this.emit(r, p, 'interrupted', {
+        state: p.state,
+        error: p.failure,
+        received: false,
+        next: 'Resolve the workspace issue, reconcile and resume. If READY, dispatch again. Do not implement locally.',
+      })
+    })
+    return { id: p.id, state: 'PREPARING', dispatchId: dispatch, delivery: 'queued', mode: r.mode }
+  }
+  verifying = new Set<Obj>()
+  scans = new Map<Obj, AbortController>()
+  async scan(p: Obj, spec: Obj, stable = false) {
+    const op = new AbortController()
+    need(!this.scans.has(p), 'A scan is still active')
+    this.scans.set(p, op)
+    p.scan = { stage: 'starting' }
+    try {
+      const result = await snapshot(spec.cwd, {
+        config: this.ctx.config.workspace || {},
+        writes: spec.writes,
+        stable,
+        signal: op.signal,
+        onProgress: (status: Obj) => {
+          p.scan = status
+        },
+      })
+      if (op.signal.aborted) throw Error('Scan cancelled')
+      p.stats.scans = (p.stats.scans || 0) + 1
+      p.stats.hashBytes = (p.stats.hashBytes || 0) + p.scan.bytes
+      p.stats.scanMs = (p.stats.scanMs || 0) + p.scan.elapsedMs
+      return result
+    } finally {
+      if (p.scan.stage !== 'done') p.scan.stage = op.signal.aborted ? 'cancelled' : 'failed'
+      this.scans.delete(p)
+    }
+  }
+  async prepare(r: Obj, p: Obj, spec: Obj, action: string, text: string, dispatch: string) {
+    const active = () => p.state === 'PREPARING' && p.dispatch === dispatch
+    const scan = () => {
+      need(active(), 'Preparation interrupted')
+      return this.scan(p, spec, true)
+    }
+    const snap = spec.checks.some((k: string) => r.plan.checks[k].baseline)
+      ? await baseline(r.dir, r.plan, spec, scan)
+      : await scan()
+    if (!active()) return
+    if (p.id !== 'DISCOVERY') checkBaseline(r.dir, r.plan, spec, snap)
+    p.baseline = this.store.put(r, p, 'baseline', snap)
+    await this.launch(r, p, spec, action, text, dispatch)
+  }
+  async launch(r: Obj, p: Obj, spec: Obj, action: string, text: string, dispatch: string) {
+    const repair = action === 'repair' || !!p.transferPending
+    p.state = 'STARTING'
+    const samePhase =
+      ['repair', 'reply', 'resume'].includes(action) && !!p.sid && r.sessions[spec.lane] === p.sid
+    const resume =
+      samePhase &&
+      !(repair && (p.lastModels || 0) >= (this.ctx.config.execution?.freshRepairAfterModels ?? 60))
+    p.sid = resume ? p.sid : uid()
+    if (!resume || p.modelStart == null) p.modelStart = p.stats.models
+    need(!this.slots.has(p.sid), 'Previous worker still attached')
+    const briefId = this.store.put(r, p, 'dispatches', text)
+    Object.assign(p, {
+      dispatch,
+      briefId,
+      turn: null,
+      report: null,
+      pendingReport: null,
+      reported: false,
+      evidence: null,
+      failure: null,
+      lastHash: null,
+      startedAt: Date.now(),
+      steer: null,
+    })
+    const slot: Obj = {
+      r,
+      p,
+      pending: [],
+      calls: new Map(),
+      pytestCalls: new Set(),
+      admitted: new Set(),
+      last: Date.now(),
+      progressAt: Date.now(),
+      due:
+        p.id === 'DISCOVERY' ? Date.now() + (this.ctx.config.supervision?.intervalSec ?? 120) * 1000 : 0,
+      since: 0,
+    }
+    this.slots.set(p.sid, slot)
+    this.emit(r, p, 'starting', { action, briefId }, false)
+    try {
+      const d = (slot.dsh = this.factory(
+        r.dir,
+        spec.cwd,
+        p.sid,
+        (t: string, v: any) => this.onFrame(slot, t, v),
+        this.route,
+      ))
+      await d.open(resume)
+      if (this.slots.get(p.sid) !== slot) throw Error('Startup interrupted')
+      p.state = 'RUNNING'
+      this.store.save(r)
+      await new Promise<void>((resolve, reject) => {
+        d.prompt(text, (message: string) => {
+          slot.enqueued = true
+          if (repair) {
+            p.repairs++
+            delete p.transferPending
+          }
+          r.sessions[spec.lane] = p.sid
+          p.message = message
+          this.emit(r, p, 'received', { action, repairs: p.repairs }, false)
+          resolve()
+        })
+          .then(() => this.complete(slot))
+          .catch((e: any) => {
+            this.fail(slot, e)
+            reject(e)
+          })
+      })
+      return { id: p.id, state: p.state, dispatchId: dispatch, delivery: 'confirmed', mode: r.mode }
+    } catch (e) {
+      this.fail(slot, e)
+      throw e
+    }
+  }
+  async complete(slot: Obj) {
+    const { p, r } = slot
+    if (this.slots.get(p.sid) !== slot || p.state === 'STOPPING') return
+    if (slot.end !== 'completed' || !slot.candidate || slot.dsh.questions.size) {
+      this.flush(slot)
+      this.fail(slot, Error('No completed root turn with a final report. Check the original session.'))
+      return
+    }
+    // Keep final progress in history and return it with the review, without an extra wake-up.
+    this.flush(slot, true)
+    p.lastModels = p.stats.models - p.modelStart
+    p.report = p.pendingReport || this.store.put(r, p, 'reports', slot.candidate)
+    delete p.pendingReport
+    p.stats.executionMs = (p.stats.executionMs || 0) + Date.now() - p.startedAt
+    p.state = 'VERIFYING'
+    this.store.save(r)
+    await this.release(slot)
+    if (p.state === 'VERIFYING') await this.review(r, p, p.runner, true)
+  }
+  queueReview(r: Obj, p: Obj, override?: Obj) {
+    need(
+      ['REVIEW', 'CHECK_ERROR', 'TIMEOUT', 'TAKEOVER', 'NEEDS_FIX', 'VERIFYING'].includes(p.state),
+      'Review unavailable in current state',
+    )
+    if (override) {
+      const changes: Obj = {}
+      for (const [id, c] of Object.entries<any>(override)) {
+        const old = r.plan.checks[id]
+        need(
+          this.spec(r, p).checks.includes(id) && old && !old.baseline,
+          'Use the original baseline check',
+        )
+        const next = { ...old, ...c }
+        checkTimeout(next)
+        need(
+          Object.keys(c).every(
+            (k) => k === 'timeoutSec' || JSON.stringify(c[k]) === JSON.stringify(old[k]),
+          ),
+          'Preserve the original runner, selection, coverage and assertions. Only timeoutSec may change.',
+        )
+        changes[id] = next
+      }
+      p.runner = { ...p.runner, ...changes }
+      this.store.put(r, p, 'check_revisions', p.runner)
+    }
+    void this.review(r, p, p.runner, true)
+    return { state: 'VERIFYING', phaseId: p.id, dispatchId: p.dispatch }
+  }
+  async review(r: Obj, p: Obj, override?: Obj, auto = false) {
+    need(
+      ['VERIFYING', 'CHECK_ERROR', 'TIMEOUT', 'REVIEW', 'TAKEOVER', 'NEEDS_FIX'].includes(p.state),
+      'Review unavailable in current state',
+    )
+    const spec = this.spec(r, p)
+    p.state = 'VERIFYING'
+    p.failure = null
+    const dispatch = p.dispatch
+    this.verifying.add(p)
+    this.store.save(r)
+    try {
+      const plan = override ? { ...r.plan, checks: { ...r.plan.checks, ...override } } : r.plan
+      const checkStart = Date.now()
+      const evidence = await verify(
+        plan,
+        spec,
+        this.store.load(r.id, p.baseline),
+        r.dir,
+        () => {
+          need(p.state === 'VERIFYING' && p.dispatch === dispatch, 'Verification interrupted')
+          return this.scan(p, spec)
+        },
+        p.origin || p.id,
+      )
+      if (p.state !== 'VERIFYING' || dispatch !== p.dispatch) return { state: p.state }
+      p.stats.verificationMs = (p.stats.verificationMs || 0) + Date.now() - checkStart
+      p.stats.checkRetries =
+        (p.stats.checkRetries || 0) + evidence.results.filter((v: Obj) => v.attempts?.length > 1).length
+      p.evidence = this.store.put(r, p, 'evidence', { ...evidence, dispatch })
+      p.state = evidence.results.some((v: Obj) => v.expired)
+        ? 'TIMEOUT'
+        : evidence.results.some((v: Obj) => v.checkError)
+          ? 'CHECK_ERROR'
+          : 'REVIEW'
+      const report = r.completion || p.reported ? '' : this.store.load(r.id, p.report)
+      p.reported = true
+      const summary = {
+        state: p.state,
+        reportId: p.report || p.pendingReport,
+        evidenceId: p.evidence,
+        ok: evidence.ok,
+        changed: evidence.changed.length,
+        files: evidence.changed.slice(0, 32),
+        outsidePaths: evidence.outside.slice(0, 6),
+        uncovered: evidence.coverage.uncovered.slice(0, 8),
+        outside: evidence.outside.length,
+        manual: evidence.manual,
+        checks: evidence.results.map((v: Obj) => ({
+          key: v.key,
+          failures: v.tests?.failures?.length ? v.tests.failures.slice(0, 4) : undefined,
+          timeoutSec: v.expired ? v.timeoutSec : undefined,
+          ok: v.ok,
+          code: v.code,
+          passed: v.tests?.passed,
+          failed: v.tests?.failed,
+          skipped: v.tests?.skipped,
+          errors: v.tests?.errors,
+          issue: v.issue,
+          next: guidance[v.issue],
+          detail: !v.ok ? v.tail?.slice(-420) : undefined,
+          cleanupPending: v.cleanupPending,
+          attempts: v.attempts?.length,
+          recovered: v.attempts && v.ok ? v.attempts[0].issue : undefined,
+        })),
+      }
+      this.emit(
+        r,
+        p,
+        'review_ready',
+        {
+          ...summary,
+          ...(!r.completion && report && report.length <= (p.id === 'DISCOVERY' ? 3800 : 1800)
+            ? { report }
+            : {}),
+        },
+        auto,
+      )
+      return summary
+    } catch (e: any) {
+      if (p.state === 'VERIFYING' && p.dispatch === dispatch) {
+        p.state = 'CHECK_ERROR'
+        p.failure = e.message
+        this.emit(r, p, 'check_error', {
+          state: p.state,
+          error: p.failure,
+          drift: e.drift,
+          next: 'Resolve runner or workspace access and retry dsh_review for this same delivery.',
+        })
+      }
+      return { state: p.state, error: p.failure }
+    } finally {
+      this.verifying.delete(p)
+    }
+  }
+  async respond(r: Obj, p: Obj, a: Obj) {
+    if (a.action === 'reply') {
+      need(p.state === 'REVIEW' && a.message?.trim(), 'Reply only to an ended question')
+      need(
+        /[?��]/.test(a.question || '') &&
+          a.question?.trim() &&
+          this.store.load(r.id, p.report).includes(a.question),
+        'Quote the unanswered question',
+      )
+      return this.start(r, p, 'reply', a.message)
+    }
+    const slot = this.slots.get(p.sid)
+    if (!slot || slot.p !== p) throw Error('No active session')
+    if (a.action === 'answer') {
+      slot.dsh.answer(a.key, a.result)
+      return { state: p.state }
+    }
+    need(
+      p.state === 'RUNNING' && p.turn != null && a.expectedTurn === p.turn && a.message?.trim(),
+      'Supply current turn and guidance',
+    )
+    const x = await slot.dsh.control('steer', { turn: p.turn, text: a.message })
+    p.steer = x.messageId
+    if (slot.admitted.has(p.steer)) {
+      p.admitted = p.steer
+      this.emit(r, p, 'steer_admitted', { id: p.steer }, !r.completion)
+    }
+    this.emit(r, p, 'steer_queued', { id: p.steer, message: a.message }, false)
+    return { queued: true, id: p.steer, admitted: p.admitted === p.steer }
+  }
+  async decide(r: Obj, p: Obj, a: Obj) {
+    if (a.decision === 'repair') {
+      need(p.id !== 'DISCOVERY', 'Use supplemental discovery')
+      brief(a.markdown, false)
+      need(a.markdown.length >= 90, 'Specify failure, expected behavior, fix and regression test')
+      return this.start(r, p, 'repair', '## Repair ' + (p.repairs + 1) + '\n' + a.markdown)
+    }
+    need(
+      p.state === 'REVIEW' && a.evidenceId === p.evidence && p.evidence,
+      'Review the latest evidence first',
+    )
+    if (a.decision === 'reject' && a.markdown) {
+      need(p.id !== 'DISCOVERY', 'Use supplemental discovery')
+      brief(a.markdown, false)
+      need(a.markdown.length >= 90, 'Specify a detailed correction')
+    }
+    const spec = this.spec(r, p),
+      e = this.store.load(r.id, p.evidence)
+    need(
+      e.dispatch === p.dispatch && e.fingerprint === fingerprint(await this.scan(p, spec)),
+      'Workspace changed. Recheck before deciding.',
+    )
+    need(a.note?.trim(), 'Describe independent evidence or the defect')
+    if (a.decision === 'accept') {
+      need(e.ok, 'Resolve failed checks or scope violations')
+      if (e.manual)
+        need(a.manualEvidence?.trim(), 'Supply independent verification for missing test coverage')
+      p.state = 'ACCEPTED'
+      p.handoff = a.handoff || a.note
+      p.acceptedAt = Date.now()
+    } else if (a.decision === 'reject') {
+      p.state = p.id === 'DISCOVERY' ? 'NEEDS_DISCOVERY' : p.repairs >= 3 ? 'TAKEOVER' : 'NEEDS_FIX'
+      if (p.state === 'TAKEOVER') p.takeover = true
+    } else throw Error('Unknown decision')
+    this.emit(
+      r,
+      p,
+      'decision',
+      { decision: a.decision, note: a.note, manualEvidence: a.manualEvidence, state: p.state },
+      false,
+    )
+    if (a.decision === 'reject' && a.markdown && p.state === 'NEEDS_FIX')
+      return this.decide(r, p, { decision: 'repair', markdown: a.markdown })
+    if (a.decision === 'accept' && a.dispatch) return this.chain(r, a.dispatch)
+    return this.status(r)
+  }
+
+  async control(r: Obj, p: Obj, a: Obj) {
+    const slot = this.slots.get(p.sid)
+    need(p.state !== 'SUPERSEDED', 'Use the successor phase')
+    if (['pause', 'cancel'].includes(a.action)) {
+      need(!confirmed(p), 'Phase already accepted')
+      if (p.state === 'PAUSED' && a.action === 'pause') return { state: p.state }
+      need(
+        !this.verifying.has(p) || this.scans.has(p),
+        'A check process is still running. Pause at a scan boundary or after it exits.',
+      )
+      this.scans.get(p)?.abort()
+      p.pausedFrom = p.state
+      p.state = 'STOPPING'
+      this.store.save(r)
+      if (slot && slot.p === p) {
+        await slot.dsh.control('cancel', { turn: p.turn }).catch(() => {})
+        await this.release(slot)
+      }
+      p.state = a.action === 'pause' ? 'PAUSED' : 'CANCELLED'
+      if (!this.phases(r).some((q) => q.state === 'API_ERROR')) r.degraded = false
+      this.emit(r, p, p.state.toLowerCase(), {}, false)
+      this.wake.emit(r.id)
+      return { state: p.state }
+    }
+    need(
+      a.action === 'resume' &&
+        ['RECOVERY_REQUIRED', 'RUNTIME_ERROR', 'API_ERROR', 'PAUSED'].includes(p.state),
+      'Not resumable',
+    )
+    need(
+      a.reconciled === true && a.note?.trim(),
+      'Check previous delivery and workspace first. Specify remaining work.',
+    )
+    r.degraded = false
+    if (
+      p.state === 'PAUSED' &&
+      [
+        'NEEDS_DISCOVERY',
+        'REVIEW',
+        'TAKEOVER',
+        'CHECK_ERROR',
+        'TIMEOUT',
+        'NEEDS_FIX',
+        'READY',
+        'VERIFYING',
+      ].includes(p.pausedFrom)
+    ) {
+      p.state = p.pausedFrom === 'VERIFYING' ? 'CHECK_ERROR' : p.pausedFrom
+      this.store.save(r)
+      return this.status(r)
+    }
+    if (!p.baseline) {
+      p.state = 'READY'
+      this.store.save(r)
+      return this.status(r)
+    }
+    if (p.report && !a.recoveredReport && p.state === 'RECOVERY_REQUIRED') {
+      p.state = 'CHECK_ERROR'
+      this.store.save(r)
+      return this.status(r)
+    }
+    if (a.recoveredReport?.trim()) {
+      p.report = this.store.put(r, p, 'reports', a.recoveredReport)
+      p.state = 'VERIFYING'
+      return this.queueReview(r, p)
+    }
+    if (p.previous === 'NEEDS_FIX' && p.message == null) {
+      p.state = 'NEEDS_FIX'
+      this.store.save(r)
+      return this.status(r)
+    }
+    return this.start(r, p, 'resume', '## Reconciled continuation\n' + a.note)
+  }
+  read(r: Obj, a: Obj) {
+    const p = this.phases(r).find((p) => p.id === a.phaseId)
+    if (a.phaseId) need(p, 'Unknown phase')
+    if (a.kind === 'metrics') return this.metrics(r)
+    if (a.kind === 'progress' || a.kind === 'history') {
+      const events = this.store.getEvents(
+        r.id,
+        false,
+        a.after ?? 0,
+        a.phaseId || '',
+        a.kind === 'progress' ? 'progress' : '',
+        5,
+      )
+      return { events, next: events.at(-1)?.seq }
+    }
+    if (a.kind === 'artifacts') return this.store.list(r.id, a.phaseId)
+    if (a.kind === 'questions')
+      return [...(this.slots.get(p?.sid)?.dsh.questions.values() || [])].map(
+        ({ key, method, params }) => ({ key, method, params }),
+      )
+    if (a.kind === 'diff') {
+      need(p && p.evidence && !live(p), 'Review evidence first')
+      const file = a.file
+      need(this.store.load(r.id, p!.evidence).changed.includes(file), 'Not in the changed set')
+      const cwd = this.spec(r, p!).cwd
+      const diff = spawnSync(
+        'git',
+        [
+          '-c',
+          'core.fsmonitor=false',
+          'diff',
+          '--no-ext-diff',
+          '--no-textconv',
+          'HEAD',
+          '--',
+          ':(literal)' + file,
+        ],
+        { cwd, windowsHide: true, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+      )
+      need(
+        diff.status === 0 && diff.stdout,
+        'No tracked HEAD diff. Inspect new files directly and compare with baseline hashes.',
+      )
+      return page(diff.stdout, a.offset)
+    }
+    const id =
+      a.artifactId ||
+      (
+        {
+          report: p?.report,
+          inventory: r.discovery?.report,
+          evidence: p?.evidence,
+          brief: p?.briefId,
+          plan: r.planId,
+          changes: p?.evidence,
+        } as Obj
+      )[a.kind]
+    need(id, 'Specify artifactId or a valid phase and kind')
+    let v = this.store.load(r.id, id)
+    if (a.kind === 'changes') v = { changed: v.changed, outside: v.outside }
+    return { artifactId: id, ...page(typeof v === 'string' ? v : JSON.stringify(v), a.offset) }
+  }
+  metrics(r: Obj) {
+    return {
+      events: this.store.metrics(r.id),
+      waits: r.waits,
+      collections: r.collections,
+      durationMs: (r.closed || Date.now()) - r.created,
+      phases: this.phases(r).map((p) => ({
+        id: p.id,
+        ...p.stats,
+        repairs: p.repairs,
+        takeover: !!p.takeover,
+      })),
+      hostTokens: 'Unavailable unless measured separately by the host.',
+    }
+  }
+  async finish(r: Obj, a: Obj) {
+    need(
+      r.plan && this.phases(r).every((p) => resolved(r, p)) && a.note?.trim(),
+      'Complete all phases and supply final integration review',
+    )
+    const latest = new Map<string, Obj>()
+    for (const p of Object.values<Obj>(r.phases)
+      .filter(confirmed)
+      .sort((a, b) => a.acceptedAt - b.acceptedAt))
+      latest.set(this.spec(r, p).cwd, p)
+    for (const [cwd, p] of latest) {
+      const spec = this.spec(r, p)
+      const e = this.store.load(r.id, p.evidence)
+      need(
+        e.fingerprint === fingerprint(await this.scan(p, spec)),
+        'Final workspace changed. Reopen the affected last phase.',
+      )
+    }
+    r.closed = Date.now()
+    this.emit(r, undefined, 'finished', { note: a.note }, false)
+    save(join(r.dir, 'metrics.json'), this.metrics(r))
+    save(join(r.dir, 'manifest.json'), { ...this.status(r), artifacts: this.store.list(r.id) })
+    return {
+      state: 'DONE',
+      archive: r.dir,
+      requirements: r.plan.requirements.length,
+      waits: r.waits,
+      collections: r.collections,
+    }
+  }
+  // Persist mutation receipts before suspending the client. A lost connection never repeats delivery.
+  async handle(name: string, a: Obj, signal?: AbortSignal) {
+    const out = await this.call(name, a, signal)
+    const r = this.runs.get(a.runId)
+    if (
+      !r ||
+      r.mode !== 'completion' ||
+      a.collect === false ||
+      !(a.collect || Number(process.env.DSH_COLLECT_SEC) > 0)
+    )
+      return out
+    const dispatched = out.dispatched?.some((item: Obj) => item.dispatchId)
+    const take =
+      dispatched ||
+      (['discover', 'decide', 'respond', 'control', 'review'].includes(name) &&
+        (out.dispatchId || out.state === 'VERIFYING' || (name === 'respond' && a.action === 'answer')))
+    if (!take || this.waiting.has(r.id)) return out
+    const batch = await this.wait(r, {}, signal, true)
+    const errors = out.dispatched?.filter((x: Obj) => x.error)
+    return { ...batch, runId: r.id, revision: r.rev, errors: errors?.length ? errors : undefined }
+  }
+  async call(name: string, a: Obj, signal?: AbortSignal) {
+    const read = ['status', 'read', 'wait'].includes(name)
+    const r = this.runs.get(a.runId)
+    if (name === 'status' && !a.runId)
+      return {
+        thread: this.ctx.thread,
+        runs: [...this.runs.values()]
+          .slice(-15)
+          .map((r) => ({ id: r.id, state: this.status(r).state, created: r.created })),
+      }
+    if (name !== 'begin' && !r) throw Error('Unknown run in this thread')
+    if (r && a.ackThrough != null && a.ackThrough !== 0) {
+      this.store.ack(r.id, a.ackThrough)
+      this.schedule(r)
+    }
+    if (name === 'wait') return this.wait(r!, a, signal)
+    if (name === 'status') return this.status(r!)
+    if (name === 'read') return this.read(r!, a)
+    need(!read && valid(a.requestId), 'Provide a unique requestId for every mutation')
+    const target = r && this.phases(r).find((p) => p.id === a.phaseId)
+    const interrupt =
+      this.busy &&
+      name === 'control' &&
+      ['pause', 'cancel'].includes(a.action) &&
+      target &&
+      !confirmed(target) &&
+      this.scans.has(target)
+    need(!this.busy || interrupt, 'Mutation in progress. Retry with same requestId.')
+    const key = a.requestId,
+      hash = fingerprint([name, a])
+    const prior = this.store.receipt(key, hash)
+    if (prior) return prior
+    if (!interrupt) this.busy = true
+    try {
+      const out = name === 'begin' ? await this.begin(a) : await this.mutate(r!, name, a)
+      this.store.remember(key, hash, out)
+      return out
+    } finally {
+      if (!interrupt) this.busy = false
+    }
+  }
+  async chain(r: Obj, phases: string[]) {
+    try {
+      return await this.dispatch(r, { phases, expectedRevision: r.rev })
+    } catch (e: any) {
+      return { ...this.status(r), committed: true, dispatchError: e.message }
+    }
+  }
+  async dispatch(r: Obj, a: Obj) {
+    need(a.expectedRevision === r.rev, 'Specify expectedRevision from the committed plan')
+    const ids = a.phases || [a.phaseId]
+    need(
+      ids.length > 0 &&
+        new Set(ids).size === ids.length &&
+        ids.every((id: string) => Object.hasOwn(r.phases, id) && this.ready(r, r.phases[id])),
+      'Not ready',
+    )
+    const specs = ids.map((id: string) => this.spec(r, r.phases[id]))
+    const other = [...this.runs.values()].flatMap((run) =>
+      this.phases(run).filter((q) => held(q) && !(run === r && ids.includes(q.id))),
+    )
+    need(
+      specs.length + other.length <= 4 &&
+        specs.length + this.phases(r).filter((q) => held(q) && !ids.includes(q.id)).length <=
+          r.maxParallel &&
+        specs.every((spec: Obj, i: number) =>
+          specs.slice(0, i).every((prev: Obj) => !conflict(spec, prev)),
+        ),
+      'Split this batch into independent ready lanes',
+    )
+    const dispatched: Obj[] = []
+    for (const id of ids) {
+      try {
+        dispatched.push(await this.start(r, r.phases[id], 'dispatch'))
+      } catch (e: any) {
+        dispatched.push({ id, error: e.message })
+        break
+      }
+    }
+    return { dispatched }
+  }
+  async supersede(r: Obj, a: Obj) {
+    const old = Object.hasOwn(r.phases, a.phaseId) ? r.phases[a.phaseId] : null
+    need(
+      r.complex &&
+        old &&
+        ['REVIEW', 'NEEDS_FIX'].includes(old.state) &&
+        !this.phases(r).some(live) &&
+        old.repairs < 3 &&
+        old.evidence &&
+        a.evidenceId === old.evidence &&
+        a.expectedRevision === r.rev &&
+        a.note?.trim(),
+      'Require current revision, reviewed evidence, reason and available repair',
+    )
+    const prior = this.spec(r, old)
+    const evidence = this.store.load(r.id, old.evidence)
+    need(
+      evidence.dispatch === old.dispatch &&
+        !evidence.outside.length &&
+        evidence.fingerprint === fingerprint(await this.scan(old, prior)),
+      'Resolve original scope violations and drift before transfer',
+    )
+    const next = a.phase
+    need(
+      next &&
+        valid(next.id) &&
+        !Object.hasOwn(r.phases, next.id) &&
+        Array.isArray(next.writes) &&
+        next.writes.length &&
+        next.writes.every((x: string) => typeof x === 'string' && !/[?*]/.test(x)),
+      'Specify a new phase ID and exact extra write paths',
+    )
+    need(
+      next.writes.some((x: string) => !prior.writes.includes(x)),
+      'Require additional scope',
+    )
+    need(
+      next.writes.every((x: string) => next.markdown?.includes(x)),
+      'Explain each additional target in the brief',
+    )
+    const combined = {
+      ...prior,
+      id: next.id,
+      markdown: next.markdown,
+      targets: [...new Set([...prior.targets, ...next.writes])],
+      acceptance: [...prior.acceptance, ...(next.acceptance || [])],
+      writes: [...new Set([...prior.writes, ...next.writes])],
+    }
+    const input = { ...r.plan, phases: [...r.plan.phases, combined] }
+    const checked = planFor(r, input)
+    // One durable state transition. The successor retains the original baseline, checks and repair budget.
+    const planId = this.store.put(r, undefined, 'plans', checked)
+    const b = this.store.put(r, combined, 'briefs', combined.markdown)
+    const p: Obj = {
+      ...phaseState(combined),
+      origin: old.origin || old.id,
+      inheritedFrom: old.id,
+      transferPending: true,
+      repairs: old.repairs,
+      runner: old.runner,
+      baseline: old.baseline,
+      briefId: b,
+    }
+    Object.assign(old, { state: 'SUPERSEDED', successor: p.id })
+    r.phases[p.id] = p
+    Object.assign(r, { rev: r.rev + 1, plan: checked, planId, draft: undefined })
+    this.emit(
+      r,
+      old,
+      'superseded',
+      { successor: p.id, reason: a.note, evidenceId: old.evidence, revision: r.rev },
+      false,
+    )
+    return this.status(r)
+  }
+  async mutate(r: Obj, name: string, a: Obj) {
+    need(!r.closed, 'Run closed')
+    if (a.expectedRevision != null) need(a.expectedRevision === r.rev, 'Stale plan revision')
+    if (name === 'plan') {
+      if (a.action === 'supersede') return this.supersede(r, a)
+      if (a.dispatch)
+        need(['submit', 'commit', 'revise'].includes(a.action), 'Dispatch requires a committed plan')
+      const result = this.plan(r, a)
+      if (!a.dispatch) return result
+      return this.chain(r, a.dispatch)
+    }
+    if (name === 'discover') {
+      const d = r.discovery
+      need(d && ['READY', 'NEEDS_DISCOVERY'].includes(d.state), 'Discovery not ready')
+      brief(a.markdown, false)
+      d.state = 'READY'
+      d.discoveryBrief =
+        'Read-only investigation. Do not write to the project or implement changes.\n' + a.markdown
+      return this.start(r, d, 'discover')
+    }
+    if (name === 'dispatch') return this.dispatch(r, a)
+    if (name === 'finish') return this.finish(r, a)
+    const p = this.phases(r).find((p) => p.id === a.phaseId)
+    if (!p) throw Error('Unknown phase')
+    if (a.dispatchId != null) need(a.dispatchId === p.dispatch, 'Stale dispatch')
+    if (name === 'respond') return this.respond(r, p, a)
+    if (name === 'control') return this.control(r, p, a)
+    if (name === 'review') {
+      need(p.state !== 'VERIFYING', 'Independent checks are already running')
+      if (confirmed(p)) {
+        need(!a.checks, 'Reopen with the original checks first')
+        need(
+          a.reopen && a.note && !this.phases(r).some(live),
+          'Provide reopen and explain final workspace drift',
+        )
+        const spec = this.spec(r, p)
+        need(
+          !Object.values<Obj>(r.phases).some(
+            (q) =>
+              q !== p && confirmed(q) && conflict(this.spec(r, q), spec) && q.acceptedAt > p.acceptedAt,
+          ),
+          'Reopen the latest affected phase',
+        )
+        p.state = 'REVIEW'
+      }
+      return this.queueReview(r, p, a.checks)
+    }
+    if (name === 'decide') return this.decide(r, p, a)
+    throw Error('Unsupported operation')
+  }
+}

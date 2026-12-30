@@ -1,0 +1,5 @@
+interface:
+  display_name: "DSH Supervisor"
+  short_description: "Delegate to DeepSeek Harness and verify each phase"
+  default_prompt: "Use $dsh-supervisor to delegate this task to DeepSeek Harness, plan from verified facts and independently review the result."
+

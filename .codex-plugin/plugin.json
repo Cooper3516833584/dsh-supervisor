@@ -1,0 +1,11 @@
+{
+  "name": "dsh-supervisor",
+  "version": "2.3.0",
+  "description": "Delegate work to DeepSeek Harness with public milestones and evidence-based review.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "DSH Supervisor",
+    "shortDescription": "Plan, delegate and independently verify DeepSeek Harness work."
+  }
+}

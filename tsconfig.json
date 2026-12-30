@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "target": "ES2023",
+    "allowJs": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["node"],
+    "strictNullChecks": true
+  },
+  "include": ["src/**/*.ts","src/snapshot-worker.mjs"]
+}
