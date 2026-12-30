@@ -266,7 +266,8 @@ test('structured results and Unicode pages', () => {
   assert.equal(testResults('node', '# pass 4\n# fail 0').passed, 4)
   assert.equal(testResults('go', '{"Test":"TestA","Action":"pass"}').passed, 1)
   const msg = 'a'.repeat(5199) + '🟢 end'
-  const a = page(msg)
+  assert.equal(page(msg).text, msg)
+  const a = page(msg, 0, 5200)
   assert.equal(a.text + page(msg, a.nextOffset).text, msg)
 })
 
@@ -676,4 +677,193 @@ test('restricted snapshot cannot expose credentials or bypass manual review', as
   await complete()
   await assert.rejects(call('read', { kind: 'diff', file: '.env' }), /unavailable/)
   assert.equal(JSON.parse((await call('read', { kind: 'risk' })).text)[0].level, 2)
+})
+
+test('grouped review, unbounded complete delivery, batch queries, probes and archive', async (t) => {
+  const { call, r, e, dispatch, complete, frame } = await setup(t, { notificationMode: 'completion' })
+  const cfg = structuredClone(plan)
+  cfg.phases[0].verification = {
+    contracts: [
+      {
+        id: 'C01',
+        title: 'Output contract',
+        priority: 'critical',
+        targets: ['compute'],
+        invariants: ['Return zero'],
+      },
+    ],
+  }
+  await call('plan', { action: 'submit', plan: cfg })
+  await dispatch()
+  frame('assistant/message', {
+    message: { content: [{ type: 'text', text: 'a'.repeat(65000) + 'end' }] },
+  })
+  frame('step/start', { step: 2 })
+  const file = path.join(r.workspace, 'a.js')
+  fs.writeFileSync(file, 'function compute(){ return 0 }\nmodule.exports=compute\n')
+  await complete()
+  const x = e.batch(r)[0]
+  assert.equal(x.progress[0].text.length, 65003)
+  assert.equal(x.units[0].contract, 'C01')
+  const u = x.units[0]
+  const queries = [
+    { mode: 'source', file: 'a.js', ranges: [[1, 2]] },
+    { mode: 'symbol', symbol: 'compute' },
+    { mode: 'review', units: [u.id] },
+  ]
+  const out = await call('inspect', { queries })
+  assert.match(JSON.stringify(out), /function compute/)
+  await assert.rejects(call('inspect', { mode: 'source', file: '../other' }))
+  assert.deepEqual(JSON.parse((await call('read', { kind: 'run_diff', phaseId: undefined })).text), [
+    'a.js',
+  ])
+  const evidenceId = r.phases.A.evidence
+  const probe = await call('review', {
+    action: 'probe',
+    contract: 'C01',
+    evidenceId,
+    verification: { kind: 'node', source: 'require("node:assert/strict").equal(require("./a.js")(),0)' },
+  })
+  assert.equal(probe.ok, true, probe.detail)
+  const accept = {
+    decision: 'accept',
+    evidenceId,
+    note: 'Verified',
+    manualEvidence: 'Independent probe and code',
+    reviews: [
+      {
+        units: [u.id],
+        result: 'verified',
+        basis: ['invalid'],
+        finding: 'Confirmed zero at the export.',
+      },
+    ],
+  }
+  await assert.rejects(call('decide', accept), /reference/)
+  accept.reviews[0].basis = [probe.id]
+  await call('decide', accept)
+  await call('finish', { note: 'complete', language: 'zh' })
+  for (const f of ['report.md', 'verification.md', 'issues.md', 'changes.json', 'usage.json'])
+    assert(fs.existsSync(path.join(r.dir, f)))
+  assert.equal((await call('usage')).measurementStatus, 'INCOMPLETE')
+})
+test('adaptive pytest baseline uses a fresh copy and needs acknowledgement', async (t) => {
+  const { call, r, dispatch, complete, store } = await setup(t)
+  fs.writeFileSync(
+    path.join(r.workspace, 'test_old.py'),
+    'def test_old():\n assert 1 == 2\n\ndef test_ok():\n assert True\n',
+  )
+  const cfg = structuredClone(plan)
+  cfg.checks = { test: { format: 'pytest', argv: ['python', '-m', 'pytest', '-q'] } }
+  cfg.phases[0].checks = ['test']
+  await call('plan', { action: 'submit', plan: cfg })
+  await dispatch()
+  fs.writeFileSync(path.join(r.workspace, 'a.js'), 'a')
+  await complete()
+  const p = r.phases.A
+  const ev = store.load(r.id, p.evidence)
+  const d = ev.results[0].diagnosis
+  assert.equal(d.cases[0].kind, 'EXISTING_FAILURE', JSON.stringify(d))
+  const a = {
+    decision: 'accept',
+    evidenceId: p.evidence,
+    note: 'Reviewed unchanged failure',
+    manualEvidence: 'Unchanged assertion confirmed unrelated',
+  }
+  await assert.rejects(call('decide', a), /acknowledge/)
+  await call('decide', { ...a, acknowledgedBaselineFailures: [d.cases[0].baselineId] })
+  assert(!fs.readdirSync(r.dir).some((x) => x.startsWith('verify-')))
+})
+test('inspection refuses drift and exact source is never cut to 5200 characters', async (t) => {
+  const { call, r, submit, dispatch, complete } = await setup(t)
+  await submit()
+  await dispatch()
+  const file = path.join(r.workspace, 'a.js')
+  fs.writeFileSync(file, '//' + 'x'.repeat(15000) + 'end')
+  await complete()
+  const view = await call('inspect', { mode: 'source', file: 'a.js' })
+  assert.equal(Object.values(view.data)[0].text.length, 15005)
+  fs.appendFileSync(file, 'changed')
+  await assert.rejects(call('inspect', { mode: 'source', file: 'a.js' }), /drift/)
+})
+
+test('a repair in a sibling function reopens only affected contract units', async (t) => {
+  const { call, r, e, dispatch, complete } = await setup(t, { notificationMode: 'completion' })
+  const cfg = structuredClone(plan)
+  cfg.phases[0].verification = {
+    contracts: ['first', 'second'].map((name, i) => ({
+      id: 'C' + i,
+      title: name,
+      targets: [name],
+      invariants: ['Return zero'],
+    })),
+  }
+  await call('plan', { action: 'submit', plan: cfg })
+  await dispatch()
+  const file = path.join(r.workspace, 'a.js')
+  const source = (n) => 'function first() {return 0}\nfunction second() {return ' + n + '}\n'
+  fs.writeFileSync(file, source(1))
+  await complete()
+  const ev = e.batch(r)[0]
+  const a = ev.units.find((x) => x.contract === 'C0'),
+    b = ev.units.find((x) => x.contract === 'C1')
+  const read = await call('inspect', { mode: 'symbol', symbol: 'first' })
+  await call('decide', {
+    decision: 'reject',
+    evidenceId: ev.evidenceId,
+    note: 'second returns one',
+    reviews: [
+      {
+        units: [a.id],
+        result: 'verified',
+        basis: Object.keys(read.data),
+        finding: 'first returns zero without side effects',
+      },
+    ],
+    defects: [
+      {
+        unitId: b.id,
+        actual: 'returns 1',
+        expected: 'returns 0',
+        fix: 'return zero',
+        regression: 'assert zero',
+      },
+    ],
+  })
+  fs.writeFileSync(file, source(0))
+  await complete()
+  const latest = e.batch(r).at(-1)
+  assert.deepEqual(latest.inheritedUnits, [a.id])
+  assert.deepEqual(
+    latest.units.map((x) => x.id),
+    [b.id],
+  )
+  await assert.rejects(
+    call('decide', {
+      decision: 'accept',
+      evidenceId: latest.evidenceId,
+      note: 'verified',
+      reviews: [
+        {
+          units: [b.id],
+          result: 'verified',
+          basis: Object.keys(read.data),
+          finding: 'inspected previous version',
+        },
+      ],
+    }),
+    /reference/,
+  )
+})
+test('source delivery deduplicates repeated symbol requests and allows full replay', async (t) => {
+  const { call, r, submit, dispatch, complete } = await setup(t)
+  await submit()
+  await dispatch()
+  fs.writeFileSync(path.join(r.workspace, 'a.js'), 'function fn() {return "a"}\n')
+  await complete()
+  const arg = { mode: 'symbol', symbol: 'fn' }
+  const a = await call('inspect', arg)
+  const b = await call('inspect', arg)
+  assert(Object.values(b.data)[0].alreadyDelivered)
+  assert.deepEqual((await call('inspect', { ...arg, full: true })).data, a.data)
 })

@@ -1,8 +1,14 @@
 # Verification and repair
 
-Read the review packet first. Use dsh_read kind risk for the full risk list and review with riskIds and contextLines for selected snippets. Inspect symbols, relations, requirements, assertions, coverage, commands or diagnostics only to close gaps. Candidate associations and detected risks are incomplete. Inspect missing dependencies or ambiguous evidence directly. Use diff for the phase, attempt_diff for the latest dispatch and run_diff for the combined workspace changes. Pass file for actual text. Without file the result lists paths. Follow nextOffset for remaining pages.
+Start with the completion packet. Use [verification](verification.md) for inspection, probes and baseline handling. For current evidence, one example review entry is shown below.
 
-Check the real behavior and tests. Include reviewedRisks such as [{"id":"R-example","result":"verified","evidence":"Inspected both group and private branches and verified the fallback test."}] with actual IDs and findings. Inherited items may be skipped only if the surrounding assumptions still hold. For a defect prefer a single reject with defects. Supply exact actual, expected, fix, regression and optional riskId. The worker receives the original instructions and matching diagnostics. Avoid repeating them.
+```json
+{"units":["U1","U2"],"result":"verified","basis":["E1","E2","T3"],"finding":"The tenant lookup and send both use the active group. Assertions cover a missing policy and a rejected send."}
+```
+
+Use actual unit IDs. Every unit needs corresponding independent evidence. Cite proof entries, linked source, tests or a passing probe from the same revision. F entries describe file scope only. Confirm behavior directly and provide manualEvidence for any uncovered logic. Recheck inherited conclusions if their assumptions no longer hold.
+
+Prefer one rejection with verified reviews and defects. Each defect needs actual, expected, fix and regression. Include unitId and relevant evidence IDs when known. The controller supplies context and diagnostics. Use explicit markdown instead of defects when a longer replacement brief is necessary.
 
 - Provide dsh_decide with decision accept, phaseId, evidenceId, concrete note, handoff and manualEvidence when checks are absent or coverage incomplete. Review uncovered tests independently. The phase's revision must still match the workspace.
 - For an actual defect send decision reject with evidenceId, note and markdown together. Use separate decision repair only from NEEDS_FIX. Include exact failing criterion, reproduction input, actual and expected results, location, cause if verified, constrained fix, preserved behavior and a regression assertion. Do not use reply to bypass repair accounting.

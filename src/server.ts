@@ -190,7 +190,7 @@ async function request(name: string, args: any, signal: AbortSignal) {
 }
 async function serve() {
   const server = new Server(
-    { name: 'dsh-supervisor', version: '2.4.0' },
+    { name: 'dsh-supervisor', version: '2.5.0' },
     { capabilities: { tools: {} } },
   )
   server.setRequestHandler(ListToolsRequestSchema, async () => ({

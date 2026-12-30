@@ -1,6 +1,7 @@
+import { measurement } from './review/report.mjs'
 import { Pool } from './dsh/pool.mjs'
-import { observe } from './evidence.mjs'
-import { maintain } from './cache.mjs'
+import { observe, isShell } from './dsh/tools.mjs'
+import { maintain, scrub } from './cache.mjs'
 import { pytestTempDenied } from './results.js'
 import { EventEmitter } from 'node:events'
 import { codexCallback } from './callbacks/callback.mjs'
@@ -35,6 +36,12 @@ export class Events {
         }
     }
     maintain(this)
+    const r = [...this.runs.values()]
+      .filter((x) => x.closed && !x.finalMeasurement && x.analysis)
+      .sort((a, b) => b.created - a.created)[0]
+    if (r) {
+      void measurement(this, r, { detail: 'full' }).catch(() => {})
+    }
   }
   phases(r: Obj): Obj[] {
     return [...(r.discovery ? [r.discovery] : []), ...Object.values<Obj>(r.phases)]
@@ -53,61 +60,43 @@ export class Events {
         report: reportId ? this.store.load(r.id, reportId) : undefined,
       }
       const opts = r.delivery || {}
-      const inline: any = { ...bundle }
-      let ref = false
-      for (const k of ['progress', 'report']) {
-        if (opts[k] === 'reference') {
-          delete inline[k]
-          ref = true
-        }
-        if (opts[k] === 'summary' && inline[k]) {
-          inline[k] = k === 'report' ? inline[k].slice(0, 600) : inline[k].slice(-2)
-          ref = true
+      // Archive the unmodified public delivery even if the client asks for a view.
+      data.deliveryId = this.store.put(r, p, 'deliveries', bundle)
+      if (opts.report !== 'reference') {
+        data.report = bundle.report
+        if (opts.report === 'summary' && typeof bundle.report === 'string') {
+          // Omit only explicitly redundant sections, keeping free text and warnings intact.
+          const sections = bundle.report.split(/(?=^#{1,6} )/m)
+          const remaining = sections.filter(
+            (section) =>
+              !/^#{1,6} (?:Routine progress|Completed milestones|Task recap|Original brief)\s*$/im.test(
+                section,
+              ) ||
+              /warn|fail|unresolved|unable|risk|block|issue|error|deviat|untested|not |skip|uncertain/i.test(
+                section,
+              ),
+          )
+          if (remaining.length && remaining.length !== sections.length) {
+            data.report = remaining.join('')
+            data.reportView = 'summary'
+          }
         }
       }
-      const limit = opts.mode === 'compact' ? 6000 : opts.mode === 'full' ? 48000 : 12000
-      if (
-        JSON.stringify(inline).length <= limit - 2000 &&
-        JSON.stringify(data).length + JSON.stringify(inline).length <= limit
-      )
-        Object.assign(data, inline)
-      else ref = true
-      if (ref) {
-        data.deliveryId = this.store.put(r, p, 'deliveries', bundle)
-        data.completeDeliveryAvailable = true
+      if (opts.progress !== 'reference') {
+        if (opts.progress === 'summary' || (opts.mode === 'compact' && opts.progress !== 'complete')) {
+          data.progress = bundle.progress.filter(
+            (x: Obj) =>
+              x.issue ||
+              x.milestone ||
+              /warn|fail|risk|block|issue|error|deviat|untested|not |skip|uncertain|unable|unresolved/i.test(
+                x.text || '',
+              ),
+          )
+          data.progressCount = bundle.progress.length
+        } else data.progress = bundle.progress
       }
       if (reportId) p.bundleSent = p.dispatch
     }
-    if (
-      JSON.stringify(data).length >
-      (r.completion && kind !== 'progress'
-        ? r.delivery?.mode === 'full'
-          ? 50000
-          : r.delivery?.mode === 'compact'
-            ? 6500
-            : 15000
-        : kind === 'review_ready'
-          ? 4800
-          : 2400)
-    )
-      data = {
-        ...(kind === 'review_ready'
-          ? {
-              state: data.state,
-              ok: data.ok,
-              reportId: data.reportId,
-              evidenceId: data.evidenceId,
-              reviewId: data.reviewId,
-              deliveryId: data.deliveryId,
-              requiredCount: data.requiredCount,
-              outside: data.outside,
-              failedChecks: data.checks.filter((x: Obj) => !x.ok).length,
-              more: true,
-            }
-          : {}),
-        artifactId: this.store.put(r, p, 'payload', data),
-        notice: 'Read the full event payload with dsh_read.',
-      }
     this.store.log(r, p, kind, data, notify)
     if (notify && !defer) {
       this.wake.emit(r.id)
@@ -145,15 +134,7 @@ export class Events {
     }, 200)
   }
   batch(r: Obj) {
-    const result: Obj[] = []
-    let size = 0
-    for (const e of this.store.getEvents(r.id)) {
-      const bytes = JSON.stringify(e).length
-      if (size + bytes > 5200 && size) break
-      result.push(e)
-      size += bytes
-    }
-    return result
+    return this.store.getEvents(r.id)
   }
   scansForWait(p: Obj) {
     return ['PREPARING', 'VERIFYING'].includes(p.state) ? p.scan : undefined
@@ -240,13 +221,7 @@ export class Events {
     const { p, r, dsh } = slot
     if (p.id === 'DISCOVERY' || p.state !== 'RUNNING' || p.turn == null || slot.end || slot.retrySince)
       return
-    if (
-      k === 'tool/call' &&
-      /^(?:shell|shell_command|run_shell_command|bash|powershell|pwsh|exec_command|run_command|terminal)$/i.test(
-        d.name,
-      ) &&
-      d.callId != null
-    ) {
+    if (k === 'tool/call' && isShell(d.name) && d.callId != null) {
       let cmd
       try {
         const args = typeof d.arguments === 'string' ? JSON.parse(d.arguments) : d.arguments
@@ -481,7 +456,7 @@ export class Events {
     if (server) r.degraded = true
     p.failure = server
       ? 'Check service availability and authentication.'
-      : String(error.message || error).slice(0, 400)
+      : scrub(String(error.message || error))
     this.emit(r, p, 'interrupted', { state: p.state, error: p.failure, received: !!slot.enqueued })
     void this.release(slot)
   }

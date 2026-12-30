@@ -1,6 +1,6 @@
 # Plan from evidence
 
-For discovery, request file and symbol locations, present behavior, callers, data contracts, configuration, tests, command lines, dependencies, risks, unresolved questions and a suggested decomposition. Ask for evidence separated from conjecture. Require a read-only inventory. Group related observations under relative paths. Aim for 6–10 bullets for a focused change. Expand only for material dependencies or risks. Do not request routine updates for a short inventory. Do not draft implementation phases until discovery is accepted.
+For discovery, request file and symbol locations, present behavior, callers, data contracts, configuration, tests, command lines, dependencies, risks, unresolved questions and a suggested decomposition. Ask for evidence separated from conjecture. Require a read-only inventory. Group related observations under relative paths. Cite paths and qualified symbols for each material finding. Do not request routine updates for a short inventory. Do not draft implementation phases until discovery is accepted.
 
 Call dsh_plan with action submit, runId, requestId, dispatch ["S1"] and a plan like the following. Omit dispatch only when staging the plan separately. The example uses one phase. Every requirement needs an owner. For large plans use create_draft with the requirements, checks and empty phases, then put_phase with one phase per request and commit. Validate without dispatch via validate. Revisions can replace only unsent phases. Preserve submitted order, check definitions and requirement IDs.
 
@@ -53,6 +53,6 @@ Use trusted argv checks only. Prefer python -m pytest with format pytest. The ru
 
 ## Focused review
 
-Use optional phase risks such as [{"file":"src/keys.py","line":42,"level":3,"reason":"Group fallback must never cross tenants"}]. Declare business-specific high-risk paths explicitly. Use level 2 for important logic and 3 for critical invariants. Where existing failures or regression risk justify a preflight, select stable relevant pytest checks with baseline "pytest" or "auto". Both run the selected check on the current untouched source and compare individual results later. Avoid broad baselines on trivial changes. Keep the required final suite intact.
+Use [verification](verification.md) to define critical invariants in Acceptance, include failure scenarios and choose the baseline policy. Declare additional phase risks such as [{"file":"src/keys.py","line":42,"level":3,"reason":"Group fallback must never cross tenants"}]. Use level 2 for important logic and 3 for critical invariants. Keep all user-required tests intact. Prefer adaptive replay unless a preflight baseline is warranted.
 
 For unstarted phases change only the necessary fields with dsh_plan patch_phase and phaseId, patch_check and checkId, or append_phase. Include expectedRevision and the phase or check object. Patches merge top-level fields. Preserve dispatched work and checks.

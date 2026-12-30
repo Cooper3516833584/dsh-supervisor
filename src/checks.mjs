@@ -203,8 +203,13 @@ function privateBase(args, base) {
   return clean
 }
 
-async function execute(root, c, dir) {
-  if ((c.format || c.baseline) !== 'pytest') return runOnce(root, c, dir)
+export async function execute(root, c, dir) {
+  if ((c.format || c.baseline) !== 'pytest')
+    return runOnce(root, c, dir, {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: '1',
+      ...(c.privateTemp ? { TMP: dir, TEMP: dir, TMPDIR: dir } : {}),
+    })
   const deadline = Date.now() + 1000 * checkTimeout(c)
   const attempts = []
   let first
@@ -353,7 +358,7 @@ function runOnce(root, c, dir, env = process.env, base = undefined, budgetMs = 1
         matched,
         ...(file && { xml: path.basename(file) }),
         ...(spawnError && { spawnError }),
-        tail: ok ? undefined : scrub(output.slice(-1800)).slice(-1500),
+        tail: ok ? undefined : scrub(output),
         checkError: !!checkError,
         ...(tests && { tests }),
       })
@@ -433,6 +438,12 @@ export async function verify(
       if (r.ok) delete r.tail
     }
     r.diagnosis = diagnose(r, prior)
+    if (prior && r.ok)
+      for (const x of r.diagnosis.cases)
+        if (x.kind === 'EXISTING_FAILURE') {
+          x.reproduced = true
+          x.baselineId = 'BF' + fingerprint([key, x.id, x.fingerprint]).slice(0, 12)
+        }
     if (!r.ok && !r.issue) r.issue = r.diagnosis.category
     if (r.tests?.cases && prior) {
       const priorIds = new Set(prior.map((x) => x.id))
@@ -446,7 +457,7 @@ export async function verify(
   const drift = before === after ? [] : changes(before, after, []).changed
   if (drift.length) {
     const error = Error('Workspace changed during checks. Stabilize files and verify again')
-    error.drift = { count: drift.length, sample: drift.slice(0, 6) }
+    error.drift = { count: drift.length, sample: drift }
     throw error
   }
   const diff = changes(baseline, after, p.writes)

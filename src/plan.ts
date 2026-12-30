@@ -1,3 +1,5 @@
+import { normalizeBaseline } from './verification/replay.mjs'
+import { contracts, contractPrompt } from './review/contracts.mjs'
 import { valid, type Obj } from './storage.js'
 import { need } from './dsh/util.mjs'
 import { validate, within, fingerprint, checkTimeout } from './checks.mjs'
@@ -11,7 +13,9 @@ export function brief(md: string, complex: boolean) {
   for (const name of sections)
     need(
       new RegExp('^## ' + name + '[ \\t]*\\r?\\n(?!\\s*#)\\s*[^#\\s]', 'mi').test(
-        md.replace(/^### M/gm, 'Milestone M'),
+        md
+          .replace(/^### M/gm, 'Milestone M')
+          .replace(/^### ([\w-]+) (.+) \[(critical|high|normal)\]/gim, 'Contract $1 $2'),
       ),
       'Missing populated heading: ## ' + name,
     )
@@ -26,6 +30,7 @@ export function planFor(r: Obj, input: Obj) {
         valid(key) && !c.argv?.some((s: any) => typeof s !== 'string' || s.includes('\0')),
         'Invalid check key or arguments',
       )
+      if (table === plan.checks) normalizeBaseline(c, r.verification)
       if (c.timeoutSec != null) checkTimeout(c)
       if (c.format)
         need(
@@ -72,6 +77,9 @@ export function planFor(r: Obj, input: Obj) {
       need(req.has(id), 'Unknown requirement ' + id)
       covered.add(id)
     }
+    const defined = contracts(plan, p)
+    if (defined.length) p.contracts = defined
+    else delete p.contracts
     need(p.checks?.length || p.manual?.trim(), 'Provide checks or a manual verification method')
     need(
       Array.isArray(p.writes) &&
@@ -148,6 +156,7 @@ export function prompt(r: Obj, spec: Obj, body: string, extra: string, handoffs:
   return [
     '# ' + spec.id + ' | ' + r.goal,
     body,
+    contractPrompt(spec, body),
     extra,
     'Allowed writes (empty means read-only): ' + JSON.stringify(spec.writes),
     'Acceptance: ' + JSON.stringify(spec.acceptance),
@@ -159,8 +168,8 @@ export function prompt(r: Obj, spec: Obj, body: string, extra: string, handoffs:
       ? 'If the fix needs an extra file, identify the exact path and reason in the report. Do not edit it outside the approved scope.'
       : '',
     spec.id === 'DISCOVERY'
-      ? 'Use concise grouped facts with relative paths and symbols. Aim for 6-10 bullets under 3200 characters unless more is essential for accuracy. Include tests, risks and unknowns. Skip routine progress for a short inventory. Flag blockers immediately.'
-      : 'Use supervisor_progress for significant milestones in long work. Keep each update short. Continue after posting. Do not repeat the brief or paste logs. Aim for a final report under 1500 characters.',
+      ? 'Use Markdown sections for Architecture, Entry Points, Current Behavior, Configuration, Permissions, State and Side Effects, Modification Targets, Existing Tests, Recommended Checks, Known Risks and Unknowns. Cite exact relative paths and symbols as path/to/file.py::Class.method or path/file.ts::function. Include relevant test selectors. Report unresolved blockers.'
+      : 'Use supervisor_progress for significant milestones in long work. Keep each update short. Continue after posting. Do not repeat the brief or paste logs. Report all gaps, deviations and unresolved issues.',
     spec.id !== 'DISCOVERY' &&
     spec.checks.some(
       (k: string) => (r.plan.checks[k].format || r.plan.checks[k].baseline) === 'pytest',

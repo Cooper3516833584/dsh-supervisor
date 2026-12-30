@@ -69,7 +69,7 @@ export class Store {
       throw e
     }
   }
-  getEvents(id: string, pending = true, after = 0, phase = '', kind = '', limit = 20): Obj[] {
+  getEvents(id: string, pending = true, after = 0, phase = '', kind = '', limit = -1): Obj[] {
     const q =
       'SELECT seq,phase,kind,data,time,delivered FROM events WHERE run=? AND seq>?' +
       (pending ? ' AND ack=0' : '') +
@@ -155,7 +155,7 @@ export class Store {
       .all(id)
   }
 }
-export function page(text: string, offset = 0, size = 5200) {
+export function page(text: string, offset = 0, size = text.length) {
   need(Number.isSafeInteger(offset) && offset >= 0 && offset <= text.length, 'Invalid UTF-16 offset')
   let end = Math.min(offset + size, text.length)
   if (end < text.length && /[\ud800-\udbff]/.test(text[end - 1])) end--

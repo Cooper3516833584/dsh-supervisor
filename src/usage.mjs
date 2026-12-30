@@ -180,6 +180,15 @@ export async function collect(thread, opts = {}) {
     start: Number.isFinite(lo) ? lo : null,
     end: complete ? hi : null,
     efforts: [...new Set(selected.map((id) => turns.get(id)?.effort || 'unknown'))],
+    runWindow: {
+      start,
+      end,
+      main: aggregate(main.filter((x) => x.t >= start && x.t <= end)),
+      phaseEstimate: by(
+        main.filter((x) => x.t >= start && x.t <= end),
+        'phase',
+      ),
+    },
     main: aggregate(main),
     guardian: aggregate(guardian),
     combined: aggregate(included),
@@ -250,8 +259,20 @@ export async function usage(engine, r, a) {
     closed: r.closed,
     workspaceHash: createHash('sha256').update(r.workspace).digest('hex'),
     scope: a.scope || 'run',
-    provisional: !r.closed || !host.complete,
+    measurementStatus: !r.closed
+      ? 'RUNNING'
+      : !host.available || host.invalid
+        ? 'INCOMPLETE'
+        : a.scope === 'turn' && host.complete
+          ? 'FINAL'
+          : 'PROVISIONAL',
+    provisional: !r.closed || !host.complete || a.scope !== 'turn' || !host.available || !!host.invalid,
     host: host.main,
+    runWindow: host.runWindow,
+    attribution:
+      a.scope === 'turn'
+        ? 'Whole turns may include other runs. Use the run window for per-run estimates.'
+        : undefined,
     guardian: host.guardian,
     combined: host.combined,
     available: host.available,
@@ -265,7 +286,11 @@ export async function usage(engine, r, a) {
     collections: r.collections,
   }
   const detail = {
-    phases: { phases, hostEstimate: host.phaseEstimate, guardianEstimate: host.guardianPhaseEstimate },
+    phases: {
+      phases,
+      hostEstimate: host.runWindow?.phaseEstimate || host.phaseEstimate,
+      guardianEstimate: host.guardianPhaseEstimate,
+    },
     models: host.models,
     tools,
     quota: { ...host.quota, note: host.quotaCaveat },
@@ -292,6 +317,8 @@ const metrics = [
   'takeovers',
   'waits',
   'toolCharacters',
+  'reviewEffective',
+  'executionEffective',
 ]
 export function compare(a, b, fields = metrics) {
   const reasons = []
@@ -336,6 +363,9 @@ export function report(manifest, record, passed, stats = {}) {
   const pure = manifest.mode === 'pure'
   return {
     schema: 'dsh-bench-1',
+    measurementStatus:
+      record.invalid || !record.available ? 'INCOMPLETE' : record.complete ? 'FINAL' : 'PROVISIONAL',
+    runWindow: stats.runWindow?.main,
     mode: manifest.mode,
     source: manifest.source,
     prompt: manifest.prompt,
@@ -357,6 +387,8 @@ export function report(manifest, record, passed, stats = {}) {
     passed,
     values: {
       ...main,
+      reviewEffective: stats.phases?.hostEstimate?.review?.effective ?? null,
+      executionEffective: stats.phases?.hostEstimate?.execution?.effective ?? null,
       durationMs: record.end ? record.end - record.start : null,
       guardianResponses: record.guardian?.responses,
       guardianEffective: record.guardian?.effective,

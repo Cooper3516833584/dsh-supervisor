@@ -63,7 +63,9 @@ const call = async (name, args = {}) => {
       arguments: {
         runId,
         ackThrough,
-        ...(!['wait', 'status', 'read', 'usage'].includes(name) ? { requestId: randomUUID() } : {}),
+        ...(!['wait', 'status', 'read', 'usage', 'inspect'].includes(name)
+          ? { requestId: randomUUID() }
+          : {}),
         ...args,
       },
     },
@@ -78,7 +80,7 @@ const call = async (name, args = {}) => {
 try {
   console.log('Isolated test:', root, live ? 'live isolated check' : 'local fixture')
   await client.connect(transport)
-  assert.equal((await client.listTools()).tools.length, 15)
+  assert.equal((await client.listTools()).tools.length, 16)
   const init = await call('begin', {
     goal: 'Test a single local fixture. Do not access any other directory, network or services.',
     workspace,
@@ -128,6 +130,21 @@ try {
         markdown,
         requirements: ['R'],
         acceptance: ['Fixture passes'],
+        ...(live
+          ? {
+              verification: {
+                contracts: [
+                  {
+                    id: 'C01',
+                    title: 'Formatting behavior',
+                    priority: 'critical',
+                    targets: ['format.js'],
+                    invariants: ['Trim and uppercase strings. Non-strings return an empty string.'],
+                  },
+                ],
+              },
+            }
+          : {}),
         writes: live ? ['format.js'] : [],
         checks: ['result'],
       },
@@ -181,7 +198,37 @@ try {
           repaired = true
           continue
         }
+        const reviews = []
+        if (live) {
+          const packet = await call('inspect', { phaseId: 'A', mode: 'source', file: 'format.js' })
+          const contents = Object.values(packet.data)[0].text
+          assert.match(contents, /trim/)
+          assert.match(contents, /toUpperCase/)
+          assert(ev.units.some((u) => u.contract === 'C01' && u.level === 3))
+          const checked = await call('review', {
+            phaseId: 'A',
+            action: 'probe',
+            contract: 'C01',
+            evidenceId: ev.evidenceId,
+            verification: {
+              kind: 'node',
+              source:
+                'const f=require("./format.js");require("node:assert/strict").equal(f(" a B  "),"A B")',
+              regression: true,
+            },
+          })
+          assert.equal(checked.regressionConfirmed, true, checked.detail)
+          console.log('Verified contract, source and independent before/after probe')
+          for (const u of ev.units.filter((x) => x.level >= 2))
+            reviews.push({
+              units: [u.id],
+              basis: u.contract === 'C01' ? [checked.id, ...Object.keys(packet.data)] : u.basis,
+              result: 'verified',
+              finding: 'Checked the formatter source, trim, uppercase and four independent inputs.',
+            })
+        }
         await call('decide', {
+          reviews,
           decision: 'accept',
           phaseId: 'A',
           note: 'Independent fixture assertions passed.',

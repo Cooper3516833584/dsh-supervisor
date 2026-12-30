@@ -5,11 +5,11 @@ export function caseInfo(id, status, raw = '') {
     .replace(/0x[\da-f]{6,}/gi, '<address>')
     .replace(/(pytest-of-[^\\/\s]+[\\/]pytest-)\d+/g, '$1#')
     .trim()
-  const assertion = value.match(/(?:assert|AssertionError[: ]+)\s*([^\n=]{1,160})\s*==\s*([^\n]{1,160})/)
+  const assertion = value.match(/(?:assert|AssertionError[: ]+)\s*([^\n=]+)\s*==\s*([^\n]+)/)
   const short = value
     .split(/\r?\n/)
     .filter((v) => v.trim())
-    .slice(-6)
+
     .join('\n')
   return {
     id: scrub(id),
@@ -18,9 +18,9 @@ export function caseInfo(id, status, raw = '') {
       fingerprint: createHash('sha256').update(value).digest('hex'),
       exception: value.match(/\b\w*(?:Exception|Error)\b/)?.[0],
       location: value.match(/[\w./\\-]+\.(?:py|[jt]sx?|go):\d+/)?.[0],
-      expected: value.match(/expected[: ]+([^\n]+)/i)?.[1]?.slice(0, 150) ?? assertion?.[2],
-      actual: value.match(/(?:received|actual)[: ]+([^\n]+)/i)?.[1]?.slice(0, 150) ?? assertion?.[1],
-      detail: short.slice(-520),
+      expected: value.match(/expected[: ]+([^\n]+)/i)?.[1] ?? assertion?.[2],
+      actual: value.match(/(?:received|actual)[: ]+([^\n]+)/i)?.[1] ?? assertion?.[1],
+      detail: short,
     }),
   }
 }
@@ -78,7 +78,7 @@ export function diagnose(result, prior = undefined) {
       : result.expired || result.checkError
         ? 'resolve_environment_and_recheck'
         : 'inspect_and_repair',
-    tail: result.ok ? undefined : scrub(result.tail).slice(-480),
+    tail: result.ok ? undefined : scrub(result.tail),
   }
 }
 export const intact = (cases) => cases.every((x) => ['RESOLVED', 'EXISTING_FAILURE'].includes(x.kind))

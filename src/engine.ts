@@ -18,8 +18,12 @@ import {
   checkBaseline,
   checkTimeout,
 } from './checks.mjs'
-import { baselineRefs, attemptRefs, enrich, evidenceView, decision, correction } from './evidence.mjs'
-import { storage, maintain } from './cache.mjs'
+import { baselineRefs, attemptRefs, enrich, evidenceView } from './evidence.mjs'
+import { approve, correction } from './review/decision.mjs'
+import { replay, probe, acceptance } from './verification/replay.mjs'
+import { measurement, report as generateReport, exportReport } from './review/report.mjs'
+import { inspect } from './review/inspect.mjs'
+import { storage, maintain, scrub } from './cache.mjs'
 import { usage, compareIds } from './usage.mjs'
 
 const guidance: Record<string, string> = {
@@ -150,6 +154,8 @@ export class Engine extends Events {
       workspace,
       roots,
       goal: a.goal,
+      analysis: { ...this.ctx.config.analysis, ...a.analysis },
+      verification: { ...this.ctx.config.verification, ...a.verification },
       delivery: { ...this.ctx.config.delivery, ...a.delivery },
       complex,
       maxParallel,
@@ -163,6 +169,7 @@ export class Engine extends Events {
       routeKey: fingerprint(this.route),
     }
     if (discover) r.discovery = phaseState(discovery)
+    if (this.ctx.config.verification?.requireAllPassed) r.verification.requireAllPassed = true
     const desired = a.notificationMode || this.ctx.config.notifications?.mode || 'auto'
     r.completion = desired !== 'long_wait'
     if (desired === 'auto' || desired === 'completion') r.mode = 'completion'
@@ -298,7 +305,7 @@ export class Engine extends Events {
     void this.prepare(r, p, spec, action, text, dispatch).catch((error) => {
       if (p.dispatch !== dispatch || !['PREPARING', 'STARTING'].includes(p.state)) return
       p.state = 'RECOVERY_REQUIRED'
-      p.failure = String(error.message || error).slice(0, 450)
+      p.failure = scrub(String(error.message || error))
       this.emit(r, p, 'interrupted', {
         state: p.state,
         error: p.failure,
@@ -518,11 +525,19 @@ export class Engine extends Events {
         p.origin || p.id,
       )
       if (p.state !== 'VERIFYING' || dispatch !== p.dispatch) return { state: p.state }
+      if (spec.checks.length && evidence.results.some((x: Obj) => x.tests?.failed)) {
+        await replay(this, r, p, spec, evidence, plan, p.forceBaseline === true)
+        delete p.forceBaseline
+        need(
+          evidence.fingerprint === fingerprint(await this.scan(p, spec)),
+          'Workspace drift during baseline verification',
+        )
+      }
       p.stats.verificationMs = (p.stats.verificationMs || 0) + Date.now() - checkStart
       p.stats.checkRetries =
         (p.stats.checkRetries || 0) + evidence.results.filter((v: Obj) => v.attempts?.length > 1).length
       maintain(this)
-      const review = enrich(this.store, r, p, spec, evidence)
+      const review = await enrich(this.store, r, p, spec, evidence)
       p.evidence = this.store.put(r, p, 'evidence', { ...evidence, dispatch })
       p.state = evidence.results.some((v: Obj) => v.expired)
         ? 'TIMEOUT'
@@ -536,16 +551,20 @@ export class Engine extends Events {
         state: p.state,
         reportId: p.report || p.pendingReport,
         evidenceId: p.evidence,
-        ok: evidence.ok,
+        ok: evidence.ok && !evidence.results.some((x: Obj) => x.tests?.failed),
+        baselineFailures: evidence.results.flatMap(
+          (x: Obj) =>
+            x.diagnosis?.cases.filter((v: Obj) => v.baselineId).map((v: Obj) => v.baselineId) || [],
+        ),
         changed: evidence.changed.length,
-        files: evidence.changed.slice(0, 32),
-        outsidePaths: evidence.outside.slice(0, 6),
-        uncovered: evidence.coverage.uncovered.slice(0, 8),
+        files: evidence.changed,
+        outsidePaths: evidence.outside,
+        uncovered: evidence.coverage.uncovered,
         outside: evidence.outside.length,
         manual: evidence.manual,
         checks: evidence.results.map((v: Obj) => ({
           key: v.key,
-          failures: v.tests?.failures?.length ? v.tests.failures.slice(0, 4) : undefined,
+          failures: v.tests?.failures?.length ? v.tests.failures : undefined,
           timeoutSec: v.expired ? v.timeoutSec : undefined,
           ok: v.ok,
           code: v.code,
@@ -567,9 +586,7 @@ export class Engine extends Events {
         'review_ready',
         {
           ...summary,
-          ...(!r.completion && report && report.length <= (p.id === 'DISCOVERY' ? 3800 : 1800)
-            ? { report }
-            : {}),
+          ...(!r.completion && report ? { report } : {}),
         },
         auto,
       )
@@ -647,8 +664,17 @@ export class Engine extends Events {
     need(a.note?.trim(), 'Describe independent evidence or the defect')
     if (a.decision === 'accept')
       need(e.reviewId && e.reviewId === p.reviewId, 'Run dsh_review to refresh legacy evidence')
-    if (a.decision === 'accept') need(e.ok, 'Resolve failed checks or scope violations')
-    const verified = decision(this.store, r, p, a)
+    if (a.decision === 'accept') {
+      need(
+        acceptance(e, a, r.verification),
+        'Resolve failed checks or scope violations. Explicitly acknowledge independently reproduced baseline failures with manualEvidence.',
+      )
+      need(
+        !(p.probes || []).some((x: Obj) => !x.ok && x.evidenceId === p.evidence),
+        'Recheck failed probes and review new evidence before acceptance',
+      )
+    }
+    const verified = approve(this.store, r, p, a)
     if (a.decision === 'accept') {
       if (e.manual)
         need(a.manualEvidence?.trim(), 'Supply independent verification for missing test coverage')
@@ -659,7 +685,7 @@ export class Engine extends Events {
       p.state = p.id === 'DISCOVERY' ? 'NEEDS_DISCOVERY' : p.repairs >= 3 ? 'TAKEOVER' : 'NEEDS_FIX'
       if (p.state === 'TAKEOVER') p.takeover = true
     } else throw Error('Unknown decision')
-    p.verified = verified
+    p.unitReviews = verified
     this.emit(
       r,
       p,
@@ -667,6 +693,9 @@ export class Engine extends Events {
       {
         decision: a.decision,
         reviewedRisks: a.reviewedRisks,
+        reviews: a.reviews,
+        defects: a.defects,
+        baseline: a.acknowledgedBaselineFailures,
         note: a.note,
         manualEvidence: a.manualEvidence,
         state: p.state,
@@ -753,7 +782,24 @@ export class Engine extends Events {
     return this.start(r, p, 'resume', '## Reconciled continuation\n' + a.note)
   }
   read(r: Obj, a: Obj) {
-    const p = this.phases(r).find((p) => p.id === a.phaseId)
+    let p = this.phases(r).find((p) => p.id === a.phaseId)
+    if (a.kind === 'run_diff' && !a.phaseId) {
+      need(!this.phases(r).some(live), 'Wait for all phases')
+      const byWorkspace = new Map<string, Obj>()
+      for (const x of Object.values<Obj>(r.phases)
+        .filter((v) => v.reviewId && v.evidence)
+        .sort((a, b) => a.startedAt - b.startedAt))
+        byWorkspace.set(this.spec(r, x).cwd, x)
+      if (byWorkspace.size > 1 && !a.workspace)
+        return {
+          workspaces: [...byWorkspace].map(([workspace, phase]) => ({
+            workspace,
+            phaseId: phase.id,
+            changedFiles: evidenceView(this.store, r, phase, this.spec(r, phase), a).length,
+          })),
+        }
+      p = a.workspace ? byWorkspace.get(a.workspace) : [...byWorkspace.values()][0]
+    }
     if (a.phaseId) need(p, 'Unknown phase')
     if (a.kind === 'metrics') return this.metrics(r)
     if (a.kind === 'progress' || a.kind === 'history') {
@@ -763,7 +809,7 @@ export class Engine extends Events {
         a.after ?? 0,
         a.phaseId || '',
         a.kind === 'progress' ? 'progress' : '',
-        5,
+        -1,
       )
       return { events, next: events.at(-1)?.seq }
     }
@@ -852,13 +898,26 @@ export class Engine extends Events {
     this.emit(r, undefined, 'finished', { note: a.note }, false)
     maintain(this)
     save(join(r.dir, 'metrics.json'), this.metrics(r))
+    const changed = generateReport(this, r, a.language)
     try {
       save(join(r.dir, 'usage.json'), await usage(this, r, { detail: 'full' }))
-    } catch {}
+    } catch {
+      save(join(r.dir, 'usage.json'), { runId: r.id, measurementStatus: 'INCOMPLETE', scope: 'run' })
+    }
     save(join(r.dir, 'manifest.json'), { ...this.status(r), artifacts: this.store.list(r.id) })
     return {
       state: 'DONE',
       archive: r.dir,
+      changed,
+      reports: [
+        'report.md',
+        'verification.md',
+        'issues.md',
+        'changes.json',
+        'usage.json',
+        'metrics.json',
+        'manifest.json',
+      ],
       requirements: r.plan.requirements.length,
       waits: r.waits,
       collections: r.collections,
@@ -907,9 +966,11 @@ export class Engine extends Events {
     if (name === 'status' && !a.runId)
       return {
         thread: this.ctx.thread,
-        runs: [...this.runs.values()]
-          .slice(-15)
-          .map((r) => ({ id: r.id, state: this.status(r).state, created: r.created })),
+        runs: [...this.runs.values()].map((r) => ({
+          id: r.id,
+          state: this.status(r).state,
+          created: r.created,
+        })),
       }
     if (name === 'compare') return compareIds(a)
     if (name === 'storage' && ['stats', 'preview_cleanup'].includes(a.action)) return storage(this, a)
@@ -918,9 +979,19 @@ export class Engine extends Events {
       this.store.ack(r.id, a.ackThrough)
       this.schedule(r)
     }
-    if (name === 'usage') return usage(this, r!, a)
+    if (name === 'usage') return measurement(this, r!, a)
     if (name === 'wait') return this.wait(r!, a, signal)
     if (name === 'status') return this.status(r!)
+    if (name === 'inspect') {
+      const p = this.phases(r!).find((v) => v.id === a.phaseId)
+      need(
+        p &&
+          !live(p) &&
+          !this.phases(r!).some((x) => live(x) && conflict(this.spec(r!, x), this.spec(r!, p!))),
+        'Inspect completed phases only',
+      )
+      return inspect(this, r!, p, a)
+    }
     if (name === 'read') return this.read(r!, a)
     need(!read && valid(a.requestId), 'Provide a unique requestId for every mutation')
     const target = r && this.phases(r).find((p) => p.id === a.phaseId)
@@ -1034,6 +1105,7 @@ export class Engine extends Events {
       ...prior,
       id: next.id,
       markdown: next.markdown,
+      carriedContracts: prior.contracts || [],
       targets: [...new Set([...prior.targets, ...next.writes])],
       acceptance: [...prior.acceptance, ...(next.acceptance || [])],
       writes: [...new Set([...prior.writes, ...next.writes])],
@@ -1049,6 +1121,9 @@ export class Engine extends Events {
       ...phaseState(combined),
       origin: old.origin || old.id,
       inheritedFrom: old.id,
+      unitReviews: a.reviews
+        ? approve(this.store, r, old, { reviews: a.reviews, decision: 'reject' })
+        : old.unitReviews,
       transferPending: true,
       repairs: old.repairs,
       runner: old.runner,
@@ -1069,6 +1144,7 @@ export class Engine extends Events {
     return this.status(r)
   }
   async mutate(r: Obj, name: string, a: Obj) {
+    if (name === 'finish' && a.exportPath && r.closed) return exportReport(r, a.exportPath)
     need(!r.closed, 'Run closed')
     if (a.expectedRevision != null) need(a.expectedRevision === r.rev, 'Stale plan revision')
     if (name === 'plan') {
@@ -1101,6 +1177,20 @@ export class Engine extends Events {
     if (name === 'respond') return this.respond(r, p, a)
     if (name === 'control') return this.control(r, p, a)
     if (name === 'review') {
+      if (a.action === 'probe') {
+        need(
+          !this.phases(r).some((x) => live(x) && conflict(this.spec(r, x), this.spec(r, p))),
+          'Wait for outstanding changes',
+        )
+        return probe(this, r, p, this.spec(r, p), a)
+      }
+      if (a.action === 'baseline') {
+        need(
+          a.evidenceId === p.evidence && p.state === 'REVIEW',
+          'Use current evidence for baseline recheck',
+        )
+        p.forceBaseline = true
+      }
       need(p.state !== 'VERIFYING', 'Independent checks are already running')
       if (confirmed(p)) {
         need(!a.checks, 'Reopen with the original checks first')

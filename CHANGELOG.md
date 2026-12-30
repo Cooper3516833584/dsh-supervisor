@@ -1,3 +1,11 @@
+# 2.5.0
+
+- Define acceptance contracts once. Group evidence by behavior, inspect snapshots in batches and retain verified units across eligible repairs and transfers.
+- Analyze Python and JS/TS syntax, configuration examples, test assertions, call paths, guards and effects in a local worker. Record pwsh, patches and planning activity separately.
+- Add disposable probes, adaptive pytest replay, explicit historical failure handling and evidence-linked repairs.
+- Remove fixed delivery length limits. Preserve complete public deliveries with optional summary views, full evidence replay and workspace-aware diffs.
+- Archive review findings and issue reports. Separate run windows from host-turn usage and identify incomplete measurements.
+
 # 2.4.0
 
 - Add scope-aware snapshots, phase and repair diffs, syntax analysis, risk-gated acceptance, targeted review pages and concise defect-driven repairs.

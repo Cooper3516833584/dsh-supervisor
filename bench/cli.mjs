@@ -133,6 +133,8 @@ if (action === 'prepare') {
         stats.closed <= record.end,
       'Wrong archive or turn',
     )
+    // Keep the run window and record the completed turn separately in the benchmark.
+    stats = { ...stats, measurementStatus: record.invalid ? 'INCOMPLETE' : 'FINAL', turn: record.main }
   }
   const before = tree(m.workspace)
   const outcomes = cfg.checks.map((c) => {

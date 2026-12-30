@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { need } from './dsh/util.mjs'
 const sha = (b) => createHash('sha256').update(b).digest('hex')
 const MiB = 1024 ** 2
-const secret =
+export const secret =
   /(?:^|\/)(?:\.env(?:\.|$)|\.npmrc|\.pypirc|\.netrc|id_rsa|id_ed25519|.*(?:credentials?|secrets?|tokens?|password|private[-_]?key).*|.*\.(?:pem|key|pfx|p12|jks|kdbx))$/i
 export function scrub(s) {
   return String(s ?? '').replace(
@@ -13,7 +13,7 @@ export function scrub(s) {
     '[redacted]',
   )
 }
-function safe(root, file) {
+export function safe(root, file) {
   const rel = path.relative(root, file)
   if (!rel || rel.split(path.sep).includes('..') || path.isAbsolute(rel)) return false
   let at = root
@@ -28,7 +28,7 @@ export function initCache(db) {
     'CREATE TABLE IF NOT EXISTS cache(run TEXT, name TEXT, kind TEXT, bytes INTEGER, used INTEGER, PRIMARY KEY(run,name));CREATE TABLE IF NOT EXISTS maintenance(id TEXT PRIMARY KEY,time INTEGER)',
   )
 }
-function track(store, r, name, kind, size) {
+export function track(store, r, name, kind, size) {
   store.db
     .prepare('INSERT OR IGNORE INTO cache VALUES(?,?,?,?,?)')
     .run(r.id, name, kind, size, Date.now())
@@ -138,7 +138,12 @@ export function storage(engine, a = {}, now = Date.now()) {
     byKind[x.kind] = (byKind[x.kind] || 0) + x.bytes
     const owner = runs.get(x.run)
     if (!owner?.closed || owner.pinned || count >= 500) continue
-    const days = x.kind === 'xml' ? (cfg.xmlDays ?? 7) : (cfg.snapshotDays ?? 30)
+    const days =
+      x.kind === 'index'
+        ? (cfg.indexDays ?? 7)
+        : x.kind === 'xml'
+          ? (cfg.xmlDays ?? 7)
+          : (cfg.snapshotDays ?? 30)
     if (
       now - Math.max(x.used, owner.closed) < days * 86400000 &&
       used - bytes <= limit &&
@@ -149,7 +154,7 @@ export function storage(engine, a = {}, now = Date.now()) {
     try {
       need(
         path.resolve(owner.dir) === path.resolve(store.root, x.run) &&
-          /^(?:snapshots\/[a-f0-9]{64}\.gz|[a-f0-9-]{36}\.xml)$/.test(x.name),
+          /^(?:(?:snapshots|indexes)\/[a-f0-9]{64}\.gz|[a-f0-9-]{36}\.xml)$/.test(x.name),
         'Invalid cache entry',
       )
       if (fs.existsSync(f)) {

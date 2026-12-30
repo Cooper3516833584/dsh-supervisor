@@ -16,6 +16,21 @@ const res = await build({
     js: '#!/usr/bin/env node\nimport {createRequire} from "node:module";const require=createRequire(import.meta.url);',
   },
 })
+const analysis = await build({
+  entryPoints: ['src/analysis/analysis-worker.mjs'],
+  bundle: true,
+  platform: 'node',
+  target: 'node22',
+  format: 'esm',
+  outfile: 'dist/analysis-worker.mjs',
+  legalComments: 'eof',
+  minify: true,
+  metafile: true,
+  banner: {
+    js: 'import {createRequire} from "node:module";const require=createRequire(import.meta.url);',
+  },
+})
+Object.assign(res.metafile.inputs, analysis.metafile.inputs)
 fs.copyFileSync('src/usage.mjs', 'dist/usage.mjs')
 fs.copyFileSync('src/snapshot-worker.mjs', 'dist/snapshot-worker.mjs')
 fs.copyFileSync('src/dsh/bridge.mjs', 'dist/bridge.mjs')

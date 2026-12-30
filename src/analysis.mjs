@@ -1,58 +1,52 @@
 import { parse } from '@babel/parser'
-import { spawnSync } from 'node:child_process'
 import { structuredPatch, formatPatch } from 'diff'
 import { scrub } from './cache.mjs'
 
-const py = String.raw`
-import ast,json,sys
-def analyze(text):
- try:
-  nodes=ast.walk(ast.parse(text))
-  items=[]
-  for x in nodes:
-   if isinstance(x,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)): n=x.name
-   elif isinstance(x,ast.Call): n=getattr(x.func,"id",getattr(x.func,"attr","?"))
-   elif isinstance(x,ast.Assert): n="assert"
-   else: continue
-   items.append([type(x).__name__,n,x.lineno,x.end_lineno])
-  return items
- except Exception: return None
-print(json.dumps([analyze(s) for s in json.loads(sys.stdin.buffer.read())]))
-`
-export function pythonBatch(texts) {
-  if (!texts.length) return []
-  for (const cmd of process.platform === 'win32' ? ['python'] : ['python3', 'python']) {
-    const v = spawnSync(cmd, ['-I', '-B', '-c', py], {
-      windowsHide: true,
-      timeout: 3500,
-      input: JSON.stringify(texts),
-      encoding: 'utf8',
-      maxBuffer: 8 * 1024 ** 2,
-    })
-    if (v.status === 0)
-      try {
-        return JSON.parse(v.stdout)
-      } catch {}
-  }
-  return []
-}
+import { pythonBatch } from './analysis/python.mjs'
+import { js } from './analysis/javascript.mjs'
+import { parseDocument, isMap, isSeq, LineCounter } from 'yaml'
+export { pythonBatch }
+export const definition = (kind) =>
+  /Function|Method|Class|Interface|TypeAlias|Heading|JSON|YAML/.test(kind)
 export function symbols(file, text, python = undefined) {
   const out = []
   try {
     if (/\.pyi?$/.test(file)) return python || null
     if (/\.mdx?$/i.test(file)) {
       text.split('\n').forEach((s, i) => {
-        if (/^#{1,6}\s/.test(s)) out.push(['Heading', scrub(s.slice(0, 120)), i + 1, i + 1])
+        if (/^#{1,6}\s/.test(s)) out.push(['Heading', scrub(s), i + 1, i + 1])
       })
       return out
     }
-    if (/\.json$/i.test(file)) {
+    if (!text) return []
+    if (/\.ya?ml(?:\.example)?$/i.test(file)) {
+      const lc = new LineCounter(),
+        d = parseDocument(text, { schema: 'core', lineCounter: lc })
+      if (d.errors.length || d.warnings.length) return null
+      function walk(v, p) {
+        if (isMap(v))
+          for (const item of v.items) {
+            const name = p + '/' + String(item.key.value)
+            out.push([
+              'YAML',
+              name,
+              lc.linePos(item.key.range[0]).line,
+              lc.linePos((item.value || item.key).range[1]).line,
+            ])
+            walk(item.value, name)
+          }
+        else if (isSeq(v)) v.items.forEach((x, i) => walk(x, p + '/' + i))
+      }
+      walk(d.contents, '')
+      return out
+    }
+    if (/\.json(?:\.example)?$/i.test(file)) {
       JSON.parse(text)
       function keys(x, p) {
         if (x.type === 'ObjectExpression')
           for (const k of x.properties) {
             const name = p + '/' + String(k.key.value).replaceAll('~', '~0').replaceAll('/', '~1')
-            out.push(['JSON', name.slice(0, 180), k.loc.start.line, k.loc.end.line])
+            out.push(['JSON', name, k.loc.start.line, k.loc.end.line])
             keys(k.value, name)
           }
         else if (x.type === 'ArrayExpression') x.elements.forEach((s, i) => keys(s, p + '/' + i))
@@ -61,37 +55,7 @@ export function symbols(file, text, python = undefined) {
       return out
     }
     if (!/\.[cm]?[jt]sx?$/i.test(file)) return null
-    const tree = parse(text, {
-      sourceType: 'unambiguous',
-      plugins: [
-        'decorators-legacy',
-        ...(/tsx$|jsx?$/.test(file) ? ['jsx'] : []),
-        ...(/tsx?$/.test(file) ? ['typescript'] : []),
-      ],
-    })
-    function walk(node, parent) {
-      if (!node || typeof node !== 'object') return
-      if (Array.isArray(node)) {
-        for (const x of node) walk(x, parent)
-        return
-      }
-      if (!node.type) return
-      const n = node.callee || node.id || node.key || parent?.id || parent?.key
-      if (
-        /Function|Method|ClassDeclaration|CallExpression|TSInterfaceDeclaration|TSTypeAliasDeclaration/.test(
-          node.type,
-        )
-      )
-        out.push([
-          node.callee ? 'Call' : node.type,
-          n?.name || n?.property?.name || '<anonymous>',
-          node.loc.start.line,
-          node.loc.end.line,
-        ])
-      for (const v of Object.values(node)) walk(v, node)
-    }
-    walk(tree)
-    return out
+    return js(file, text)
   } catch {
     return null
   }
@@ -99,16 +63,15 @@ export function symbols(file, text, python = undefined) {
 export function patch(file, a, b, context = 3) {
   const result = structuredPatch(file, file, a, b, '', '', {
     context,
-    timeout: 250,
-    maxEditLength: 24000,
+    timeout: 2000,
   })
   if (!result) throw Error('Diff complexity limit exceeded. Inspect source manually.')
   return result
 }
 export const render = (file, a, b, context) => scrub(formatPatch(patch(file, a, b, context)))
-export function analyze(file, a, b, oldPy = undefined, newPy = undefined) {
+export function analyze(file, a, b, oldPy = undefined, newPy = undefined, parsed = undefined) {
   const before = symbols(file, a, oldPy),
-    after = symbols(file, b, newPy)
+    after = parsed ?? symbols(file, b, newPy)
   const diff = patch(file, a, b, 1)
   const added = [],
     removed = [],
@@ -136,62 +99,93 @@ export function analyze(file, a, b, oldPy = undefined, newPy = undefined) {
   const changed = next
     .map((x) => [...x, 'after'])
     .concat(prior.filter((x) => !names.has(x[1])).map((x) => [...x, 'removed']))
-  const assert = /\b(?:assert\w*|expect|raises|fail|should|assertions)\b/i
   const test = /(?:^|[./_])(?:tests?|spec|__tests__)(?:[./_]|$)/i.test(file)
-  const counts = {
-    added: added.filter((x) => assert.test(x[1])).length,
-    removed: removed.filter((x) => assert.test(x[1])).length,
-  }
   const signals = []
-  const signal = (level, reason, line, side = 'after') => signals.push({ level, reason, line, side })
-  const first = added[0]?.[0] || 1
-  const rules = [
-    [
-      3,
-      'access or identity',
-      /\b(?:permissions?|auth\w*|roles?|allowlist|admin|privilege|owner|acl|access|is_admin)\b/i,
-    ],
-    [
-      3,
-      'context isolation or fallback',
-      /fallback|tenant|group_id|user_id|session[_A-Z]?id|cross.context|global[_.]|scope_id/i,
-    ],
-    [
-      3,
-      'early exit or state transition',
-      /\b(?:continue|break|transition|rollback|commit|state\s*=|finally)\b/,
-    ],
-    [2, 'async or cache', /\b(?:await|async|Promise|cache\w*|concurrent\w*|timeout|thread\w*|lock)\b/i],
-    [2, 'default or migration', /\b(?:default\w*|migrat\w*|schema|config\w*)\b|\?\?/i],
-  ]
-  if (!/\.mdx?$/i.test(file)) {
-    for (const [level, reason, pattern] of rules) {
-      const pos = added.find((x) => pattern.test(x[1])),
-        neg = removed.find((x) => pattern.test(x[1]))
-      if (pos || neg) signal(level, reason, (pos || neg)[0], pos ? 'after' : 'before')
+  const signal = (level, reason, line, side = 'after', scope = '') => {
+    if (!signals.some((x) => x.scope === scope && x.reason === reason && x.side === side))
+      signals.push({ level, reason, line, side, scope })
+  }
+  const pos = new Set(added.map((x) => x[0])),
+    neg = new Set(removed.map((x) => x[0]))
+  const addedNodes = (after || []).filter((x) => pos.has(x[2])),
+    removedNodes = (before || []).filter((x) => neg.has(x[2]))
+  const newAssertions = addedNodes.filter((x) => x[0] === 'Assert')
+  const removedAssertions = removedNodes.filter((x) => x[0] === 'Assert')
+  const counts = { added: newAssertions.length, removed: removedAssertions.length }
+  if (before === null || after === null)
+    signal(2, 'parser unavailable or invalid syntax', added[0]?.[0] || 1)
+  for (const [nodes, side] of [
+    [addedNodes, 'after'],
+    [removedNodes, 'before'],
+  ]) {
+    for (const [kind, key, line, , owner] of nodes) {
+      const scope = (definition(kind) ? key : owner) || ''
+      const flag = (lvl, reason) => signal(lvl, reason, line, side, scope)
+      if (test) {
+        if (side === 'after' && ['Bypass', 'Swallow'].includes(kind)) flag(3, 'possible test bypass')
+        if (kind === 'Assert' && side === 'before') flag(3, 'assertion removed or replaced')
+        if (kind === 'Assert' && /mock|assert_called/i.test(key)) flag(2, 'verify mocked boundary')
+        if (
+          side === 'after' &&
+          definition(kind) &&
+          /(^|\.)test_/.test(key) &&
+          !after.some((x) => x[0] === 'Assert' && x[4] === key)
+        )
+          flag(2, 'no direct assertion identified')
+        continue
+      }
+      if (kind === 'Guard' || kind === 'Call' || kind === 'Write' || kind === 'Read') {
+        if (/permission|auth|admin|privilege|owner|has_role|allowlist/i.test(key))
+          flag(3, 'access or identity')
+        if (/fallback|tenant|(?:group|user|session|scope)_?id|cross.context|global[_.]/i.test(key))
+          flag(3, 'context isolation or fallback')
+        if (/cache|timeout|lock|reload/i.test(key)) flag(2, 'cache or lifetime')
+        if (/default|migrat|schema|config/i.test(key)) flag(2, 'default or migration')
+      }
+      if (
+        kind === 'Await' ||
+        (definition(kind) &&
+          /\basync\b/.test((side === 'after' ? added : removed).find((x) => x[0] === line)?.[1] || ''))
+      )
+        flag(2, 'asynchronous behavior')
+      if (
+        (kind === 'Exit' &&
+          (!/^Return/.test(key) ||
+            nodes.some((x) => ['Guard', 'Write', 'Await'].includes(x[0]) && x[4] === owner))) ||
+        (kind === 'Write' && /status|state/.test(key)) ||
+        kind === 'Cleanup'
+      )
+        flag(3, 'early exit or state transition')
+      if (
+        kind === 'Call' &&
+        /send|publish|enqueue|commit|rollback|write|execute|delete|kick|ban|approve|create_task/.test(
+          key,
+        )
+      )
+        flag(3, 'external effect')
     }
-    if (before === null || after === null) signal(2, 'parser unavailable or invalid syntax', first)
   }
-  if (test) {
-    const skip = added.find((x) => /\b(?:skip\w*|xfail|todo|only|xdescribe|xit|pass)\b/i.test(x[1]))
-    if (skip) signal(3, 'possible test bypass', skip[0])
-    const weak = removed.find((x) => assert.test(x[1]))
-    if (weak) signal(3, 'assertion removed or replaced', weak[0], 'before')
-    if (changed.some((x) => x[4] === 'removed' && /^test/.test(x[1])))
-      signal(3, 'test removed', 1, 'before')
-  }
+  if (test)
+    for (const [kind, name, line] of prior)
+      if (definition(kind) && /(^|\.)test/.test(name) && !names.has(name))
+        signal(3, 'test removed', line, 'before', name)
   return {
     test,
-    examples: added
-      .filter((x) => assert.test(x[1]))
-      .slice(0, 3)
-      .map(([line, s]) => [line, scrub(s.trim()).slice(0, 140)]),
+    examples: newAssertions.map((x) => [
+      x[2],
+      scrub(
+        b
+          .split('\n')
+          .slice(x[2] - 1, x[3])
+          .join('\n'),
+      ),
+    ]),
     ranges,
     added: added.length,
     removed: removed.length,
     counts,
     signals,
-    symbols: changed.slice(0, 500),
-    truncated: changed.length > 500,
+    symbols: changed.filter((x) => definition(x[0]) || x[0] === 'Call'),
+    truncated: false,
   }
 }
