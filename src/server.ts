@@ -95,7 +95,8 @@ function worker() {
         return
       }
       fs.rmSync(tokenFile, { force: true })
-      server.close(() => {
+      server.close(async () => {
+        await engine.pool.sweep('*')
         store.db.close()
         process.exit(0)
       })
@@ -189,7 +190,7 @@ async function request(name: string, args: any, signal: AbortSignal) {
 }
 async function serve() {
   const server = new Server(
-    { name: 'dsh-supervisor', version: '2.3.0' },
+    { name: 'dsh-supervisor', version: '2.4.0' },
     { capabilities: { tools: {} } },
   )
   server.setRequestHandler(ListToolsRequestSchema, async () => ({

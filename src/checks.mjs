@@ -1,3 +1,5 @@
+import { diagnose, intact, classify } from './diagnostics.mjs'
+import { scrub } from './cache.mjs'
 import { Worker } from 'node:worker_threads'
 import { testResults } from './results.js'
 import { randomUUID } from 'node:crypto'
@@ -14,6 +16,7 @@ export const within = (parent, file) => {
 }
 export function validate(plan, dir) {
   need(Array.isArray(plan.phases) && plan.phases.length, 'Missing phases')
+  for (const c of Object.values(plan.checks || {})) if (c.baseline === 'auto') c.baseline = 'pytest'
   const ids = new Map(),
     lanes = new Map()
   plan.maxParallel ??= 4
@@ -70,7 +73,11 @@ export function validate(plan, dir) {
           c.covers == null || (Array.isArray(c.covers) && c.covers.every((x) => typeof x === 'string')),
           'Invalid covers',
         )
-        need(!c.baseline || c.baseline === 'pytest', 'Only pytest supports baseline comparison')
+        need(
+          !c.baseline ||
+            (['pytest', 'auto'].includes(c.baseline) && (!c.format || c.format === 'pytest')),
+          'Only pytest supports baseline comparison',
+        )
         if (c.passPattern) new RegExp(c.passPattern, 'm')
         need(
           !c.requireTests || c.passPattern || c.format || c.baseline,
@@ -264,7 +271,13 @@ async function execute(root, c, dir) {
         result.attempts = attempts
         // A retry that dropped tests or added skips cannot clear a failed check.
         const count = (v) => v.passed + v.failed + v.errors + v.skipped
-        if (count(t) < count(first) || t.skipped > first.skipped) {
+        if (
+          count(t) < count(first) ||
+          t.skipped > first.skipped ||
+          classify(t.cases, first.cases).some((x) =>
+            ['DROPPED', 'DUPLICATE_ID', 'NEW_SKIP'].includes(x.kind),
+          )
+        ) {
           result.ok = false
           result.checkError = true
           result.issue = 'INCOMPLETE_RETRY'
@@ -340,7 +353,7 @@ function runOnce(root, c, dir, env = process.env, base = undefined, budgetMs = 1
         matched,
         ...(file && { xml: path.basename(file) }),
         ...(spawnError && { spawnError }),
-        tail: ok ? undefined : output.slice(-1500),
+        tail: ok ? undefined : scrub(output.slice(-1800)).slice(-1500),
         checkError: !!checkError,
         ...(tests && { tests }),
       })
@@ -367,7 +380,7 @@ export async function baseline(dir, plan, p, scan = () => snapshot(p.cwd, { writ
   for (const key of keys) {
     const result = await execute(p.cwd, plan.checks[key], dir)
     need(
-      usable(result),
+      usable(result) && new Set(result.tests.cases.map((x) => x.id)).size === result.tests.cases.length,
       'Incomplete pytest baseline for ' +
         key +
         ': ' +
@@ -401,19 +414,31 @@ export async function verify(
   for (const key of p.checks) {
     const c = plan.checks[key],
       r = await execute(p.cwd, c, dir)
+    let prior
     if (c.baseline) {
       const original = json(baseFile(dir, { id: originalId })).results.find((x) => x.key === key)
       need(original?.command === fingerprint(c), 'Missing matching baseline')
       const a = original.tests,
         b = r.tests
+      prior = a.cases
       r.newFailures = b.failures.filter((id) => !a.failures.includes(id))
       r.ok =
         usable(r) &&
+        !!prior &&
+        intact(classify(b.cases, prior)) &&
         !r.newFailures.length &&
         b.skipped <= a.skipped &&
         b.passed >= a.passed &&
         b.passed + b.failed >= a.passed + a.failed
       if (r.ok) delete r.tail
+    }
+    r.diagnosis = diagnose(r, prior)
+    if (!r.ok && !r.issue) r.issue = r.diagnosis.category
+    if (r.tests?.cases && prior) {
+      const priorIds = new Set(prior.map((x) => x.id))
+      r.diagnosis.newPassed = r.tests.cases.filter(
+        (x) => x.status === 'passed' && !priorIds.has(x.id),
+      ).length
     }
     results.push({ key, timeoutSec: checkTimeout(c), ...r })
   }
@@ -458,10 +483,14 @@ export async function verify(
   )
   return {
     ...diff,
+    after,
     results,
     fingerprint: fingerprint(after),
     coverage: { uncovered },
     ok: !diff.outside.length && results.every((r) => r.ok),
-    manual: !results.length || uncovered.length > 0,
+    manual:
+      !results.length ||
+      uncovered.length > 0 ||
+      results.some((x) => x.tests?.skipped > 0 && !plan.checks[x.key].baseline),
   }
 }

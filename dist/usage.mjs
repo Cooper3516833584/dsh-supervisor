@@ -1,0 +1,376 @@
+// Only aggregate counters cross the thread boundary. No messages are returned.
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { createInterface } from 'node:readline'
+import { createHash } from 'node:crypto'
+const keys = [
+  'input_tokens',
+  'cached_input_tokens',
+  'cache_write_input_tokens',
+  'output_tokens',
+  'reasoning_output_tokens',
+  'total_tokens',
+]
+const hash = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex')
+export const directory = () =>
+  path.resolve(process.env.DSH_BENCH_DIR || path.join(os.homedir(), '.dsh-supervisor', 'benchmarks'))
+function valid(id) {
+  return /^[a-zA-Z0-9_-]{1,100}$/.test(id)
+}
+const uuid = (x) => /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(x)
+function findSession(root, id) {
+  if (!uuid(id) || !fs.existsSync(root)) return
+  // Recent UUIDv7 threads can be located without a recursive scan.
+  const date = new Date(parseInt(id.slice(0, 13).replace('-', ''), 16))
+  for (const delta of [0, -1, 1]) {
+    const dir = path.join(
+      root,
+      ...new Date(+date + delta * 86400000).toISOString().slice(0, 10).split('-'),
+    )
+    if (!fs.existsSync(dir)) continue
+    const file = fs.readdirSync(dir).find((x) => x.endsWith('-' + id + '.jsonl'))
+    if (file) return path.join(dir, file)
+  }
+  function walk(dir, depth) {
+    for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (f.isFile() && f.name.endsWith('-' + id + '.jsonl')) return path.join(dir, f.name)
+      if (depth > 0 && f.isDirectory() && /^\d+$/.test(f.name)) {
+        const result = walk(path.join(dir, f.name), depth - 1)
+        if (result) return result
+      }
+    }
+  }
+  return walk(root, 3)
+}
+const sum = (rows, k) =>
+  rows.length && rows.every((x) => Number.isSafeInteger(x[k]) && x[k] >= 0)
+    ? rows.reduce((n, x) => n + x[k], 0)
+    : null
+export function aggregate(rows) {
+  const totals = Object.fromEntries(keys.map((k) => [k, sum(rows, k)]))
+  const { input_tokens: i, cached_input_tokens: c, output_tokens: o } = totals
+  return {
+    responses: rows.length,
+    ...totals,
+    uncached_input_tokens: i == null || c == null || i < c ? null : i - c,
+    effective: [i, c, o].includes(null) || c > i ? null : i - c + o,
+  }
+}
+function by(rows, key) {
+  return Object.fromEntries(
+    [...new Set(rows.map((x) => x[key]))].map((k) => [k, aggregate(rows.filter((x) => x[key] === k))]),
+  )
+}
+export async function collect(thread, opts = {}) {
+  const {
+    start = 0,
+    end = Date.now(),
+    turn,
+    scope = 'run',
+    markers = [],
+    sessions = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'),
+  } = opts
+  const file = findSession(sessions, thread)
+  if (!file) return { available: false, reason: 'Local host usage unavailable', main: aggregate([]) }
+  const rows = [],
+    limits = [],
+    turns = new Map(),
+    seen = new Set()
+  let active = '',
+    invalid = 0
+  const input = fs.createReadStream(file, { encoding: 'utf8' })
+  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+    if (
+      !line.includes('token_usage_record') &&
+      !line.includes('event_msg') &&
+      !line.includes('turn_context')
+    )
+      continue
+    let x
+    try {
+      x = JSON.parse(line)
+    } catch {
+      invalid++
+      continue
+    }
+    const p = x.payload,
+      t = Date.parse(x.timestamp)
+    if (!p || !Number.isFinite(t)) continue
+    if (
+      x.type === 'turn_context' ||
+      (x.type === 'event_msg' && ['task_started', 'task_complete', 'turn_aborted'].includes(p.type))
+    ) {
+      const id = p.turn_id || active
+      if (!id) continue
+      const v = turns.get(id) || { start: t }
+      if (x.type === 'turn_context') {
+        if (p.cwd) v.workspaceHash = createHash('sha256').update(path.resolve(p.cwd)).digest('hex')
+        v.effort = p.effort ?? p.reasoning_effort ?? v.effort
+        v.model = p.model ?? v.model
+      }
+      if (p.type === 'task_started') {
+        active = id
+        v.start = t
+      }
+      if (p.type === 'task_complete' || p.type === 'turn_aborted') {
+        v.end = t
+        v.aborted = p.type === 'turn_aborted'
+        active = ''
+      }
+      turns.set(id, v)
+    }
+    if (x.type === 'event_msg' && p.type === 'token_count' && p.rate_limits)
+      limits.push({ t, primary: p.rate_limits.primary, secondary: p.rate_limits.secondary })
+    const guardian =
+      x.type === 'event_msg' && p.type === 'raw_response_completed' && p.guardian?.parent_turn_id
+    if (!guardian && x.type !== 'token_usage_record') continue
+    if (!guardian && p.thread_id && p.thread_id !== thread) continue
+    const stats = guardian ? p.token_usage : p.usage
+    if (!stats || !p.response_id || seen.has(p.response_id)) continue
+    seen.add(p.response_id)
+    const id = guardian || p.turn_id || active
+    const marker = markers.findLast((m) => m.time <= t)
+    rows.push({
+      t,
+      id,
+      guardian: !!guardian,
+      model: p.model || turns.get(id)?.model || 'unknown',
+      phase: marker?.phase || 'preparation',
+      ...Object.fromEntries(keys.map((k) => [k, stats[k]])),
+    })
+  }
+  const selected = turn
+    ? [turn]
+    : [...turns].filter(([, v]) => v.start <= end && (v.end ?? Infinity) >= start).map(([id]) => id)
+  const complete =
+    selected.length > 0 && selected.every((id) => turns.get(id)?.end && !turns.get(id).aborted)
+  const full = scope === 'turn' || turn
+  const included = rows.filter((x) => (full ? selected.includes(x.id) : x.t >= start && x.t <= end))
+  const main = included.filter((x) => !x.guardian),
+    guardian = included.filter((x) => x.guardian)
+  const lo = full ? Math.min(...selected.map((id) => turns.get(id)?.start ?? Infinity)) : start
+  const hi = full ? Math.max(...selected.map((id) => turns.get(id)?.end ?? Date.now())) : end
+  const quota = {}
+  for (const k of ['primary', 'secondary']) {
+    const data = limits.filter((x) => x.t >= lo && x.t <= hi && x[k]).map((x) => x[k])
+    const a = data[0],
+      b = data.at(-1)
+    quota[k] = data.length
+      ? {
+          samples: data.length,
+          windowMinutes: a.window_minutes,
+          first: a.used_percent,
+          last: b.used_percent,
+          observedDelta:
+            data.length > 1 &&
+            data.every((x) => x.resets_at === a.resets_at) &&
+            b.used_percent >= a.used_percent
+              ? b.used_percent - a.used_percent
+              : null,
+        }
+      : null
+  }
+  return {
+    workspaceHash: selected.length === 1 ? turns.get(selected[0])?.workspaceHash : undefined,
+    available: !!main.length,
+    complete,
+    invalid,
+    turns: selected.length,
+    start: Number.isFinite(lo) ? lo : null,
+    end: complete ? hi : null,
+    efforts: [...new Set(selected.map((id) => turns.get(id)?.effort || 'unknown'))],
+    main: aggregate(main),
+    guardian: aggregate(guardian),
+    combined: aggregate(included),
+    models: by(main, 'model'),
+    phaseEstimate: by(main, 'phase'),
+    guardianPhaseEstimate: by(guardian, 'phase'),
+    quota,
+    quotaCaveat: 'Observed samples only. Other threads and reset windows affect quota.',
+  }
+}
+export async function usage(engine, r, a) {
+  const markers = engine.store.db
+    .prepare(
+      "SELECT time,phase,kind,json_extract(data,'$.action') AS action FROM events WHERE run=? AND kind IN ('created','starting','review_ready','check_error','decision','planned','finished') ORDER BY seq",
+    )
+    .all(r.id)
+    .map((x) => ({
+      time: x.time,
+      phase:
+        x.kind === 'finished'
+          ? 'finish'
+          : x.kind === 'starting'
+            ? x.phase === 'DISCOVERY'
+              ? 'discovery'
+              : x.action === 'repair'
+                ? 'repair'
+                : 'execution'
+            : x.kind === 'review_ready' || x.kind === 'check_error'
+              ? 'review'
+              : x.kind === 'decision' && x.phase !== 'DISCOVERY'
+                ? 'integration'
+                : 'planning',
+    }))
+  let host
+  try {
+    host = await collect(engine.ctx.thread, {
+      start: r.created,
+      end: r.closed || Date.now(),
+      scope: a.scope,
+      markers,
+    })
+  } catch {
+    host = { available: false, reason: 'Local host metadata not readable' }
+  }
+  const phases = engine
+    .phases(r)
+    .map((p) => ({ id: p.id, ...p.stats, repairs: p.repairs, takeover: !!p.takeover }))
+  const samples = phases.flatMap((x) => (x.tokens ? [x.tokens] : []))
+  const dsh = {
+    model: r.model,
+    provider: r.provider,
+    messages: phases.reduce((n, x) => n + x.models, 0),
+    samples: samples.reduce((n, x) => n + x.samples, 0),
+    ...Object.fromEntries(
+      [
+        'inputTokens',
+        'cacheReadTokens',
+        'cacheWriteTokens',
+        'outputTokens',
+        'reasoningTokens',
+        'totalTokens',
+      ].map((k) => [k, samples.every((v) => v.counts?.[k] === v.samples) ? sum(samples, k) : null]),
+    ),
+  }
+  dsh.complete = dsh.messages === dsh.samples && !!dsh.samples && dsh.totalTokens != null
+  const summary = {
+    runId: r.id,
+    closed: r.closed,
+    workspaceHash: createHash('sha256').update(r.workspace).digest('hex'),
+    scope: a.scope || 'run',
+    provisional: !r.closed || !host.complete,
+    host: host.main,
+    guardian: host.guardian,
+    combined: host.combined,
+    available: host.available,
+    dsh,
+    durationMs: (r.closed || Date.now()) - r.created,
+  }
+  const tools = {
+    events: engine.store.metrics(r.id),
+    calls: r.toolMetrics,
+    waits: r.waits,
+    collections: r.collections,
+  }
+  const detail = {
+    phases: { phases, hostEstimate: host.phaseEstimate, guardianEstimate: host.guardianPhaseEstimate },
+    models: host.models,
+    tools,
+    quota: { ...host.quota, note: host.quotaCaveat },
+    storage: engine.cacheStats(r),
+  }
+  if (a.detail === 'full') return { ...summary, hostRecord: host, ...detail }
+  return detail[a.detail] ?? summary
+}
+const metrics = [
+  'effective',
+  'uncached_input_tokens',
+  'guardianResponses',
+  'input_tokens',
+  'cached_input_tokens',
+  'output_tokens',
+  'reasoning_output_tokens',
+  'total_tokens',
+  'responses',
+  'durationMs',
+  'guardianEffective',
+  'combinedEffective',
+  'dshTokens',
+  'repairs',
+  'takeovers',
+  'waits',
+  'toolCharacters',
+]
+export function compare(a, b, fields = metrics) {
+  const reasons = []
+  for (const key of ['source', 'prompt', 'checks', 'model', 'effort', 'environment'])
+    if (!a[key] || a[key] !== b[key] || String(a[key]).split(',').includes('unknown'))
+      reasons.push('mismatch or unknown ' + key)
+  if (!a.passed || !b.passed) reasons.push('acceptance incomplete')
+  if (!a.complete || !b.complete) reasons.push('incomplete measurement')
+  if (!a.thread || !b.thread || a.thread === b.thread) reasons.push('independent threads required')
+  if (!a.start || !b.start || !a.end || !b.end || (a.start < b.end && b.start < a.end))
+    reasons.push('overlapping or missing time windows')
+  if (a.mode !== 'pure' || b.mode !== 'delegated') reasons.push('expected pure and delegated')
+  const values = {}
+  for (const key of fields) {
+    if (!metrics.includes(key)) throw Error('Unknown metric')
+    const x = a.values?.[key],
+      y = b.values?.[key]
+    values[key] = {
+      baseline: Number.isFinite(x) ? x : null,
+      candidate: Number.isFinite(y) ? y : null,
+      savedPercent:
+        !reasons.length && x > 0 && Number.isFinite(y) ? Math.round(10000 * (1 - y / x)) / 100 : null,
+    }
+  }
+  return { comparable: !reasons.length, reasons, values }
+}
+export function compareIds(a) {
+  const read = (id) => {
+    if (!valid(id)) throw Error('Invalid report ID')
+    const file = path.join(directory(), id + '.json')
+    if (fs.lstatSync(file).isSymbolicLink() || fs.statSync(file).size > 1024 ** 2)
+      throw Error('Invalid benchmark report')
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (data.schema !== 'dsh-bench-1') throw Error('Unexpected report format')
+    return data
+  }
+  return compare(read(a.baseline), read(a.candidate), a.metrics)
+}
+export function report(manifest, record, passed, stats = {}) {
+  const main = record.main
+  const phases = stats.phases?.phases || []
+  const pure = manifest.mode === 'pure'
+  return {
+    schema: 'dsh-bench-1',
+    mode: manifest.mode,
+    source: manifest.source,
+    prompt: manifest.prompt,
+    checks: manifest.checks,
+    environment: manifest.environment,
+    model: Object.keys(record.models || {}).join(','),
+    effort: record.efforts?.join(','),
+    thread: hash(manifest.thread),
+    start: record.start,
+    end: record.end,
+    complete: !!(
+      record.complete &&
+      record.available &&
+      !record.invalid &&
+      record.turns === 1 &&
+      main.effective != null &&
+      (pure || stats.runId)
+    ),
+    passed,
+    values: {
+      ...main,
+      durationMs: record.end ? record.end - record.start : null,
+      guardianResponses: record.guardian?.responses,
+      guardianEffective: record.guardian?.effective,
+      combinedEffective: record.combined?.effective,
+      dshTokens: pure ? 0 : stats.dsh?.complete ? stats.dsh.totalTokens : null,
+      repairs: pure ? 0 : phases.reduce((n, p) => n + p.repairs, 0),
+      takeovers: pure ? 0 : phases.filter((x) => x.takeover).length,
+      waits: pure ? 0 : (stats.tools?.waits?.calls ?? 0),
+      toolCharacters: pure
+        ? null
+        : stats.tools?.calls
+          ? Object.values(stats.tools.calls).reduce((n, x) => n + x.chars, 0)
+          : null,
+    },
+    quota: record.quota,
+  }
+}

@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { initCache } from './cache.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -35,6 +36,7 @@ export class Store {
         'CREATE TABLE IF NOT EXISTS receipts(key TEXT PRIMARY KEY, hash TEXT, response TEXT);' +
         'CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, run TEXT, phase TEXT, kind TEXT, file TEXT, time INTEGER);',
     )
+    initCache(this.db)
     this.db.exec("UPDATE events SET delivered='UNKNOWN' WHERE delivered='SENDING'")
   }
   all(): Obj[] {

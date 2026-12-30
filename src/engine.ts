@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Events, live } from './events.js'
 import { Store, uid, valid, page, type Obj } from './storage.js'
-import { Dsh } from './dsh/runtime.mjs'
+
 import { need, json, save, routing } from './dsh/util.mjs'
 import { discovery, phaseState, planFor, prompt, brief } from './plan.js'
 import {
@@ -18,7 +18,9 @@ import {
   checkBaseline,
   checkTimeout,
 } from './checks.mjs'
-import { spawnSync } from 'node:child_process'
+import { baselineRefs, attemptRefs, enrich, evidenceView, decision, correction } from './evidence.mjs'
+import { storage, maintain } from './cache.mjs'
+import { usage, compareIds } from './usage.mjs'
 
 const guidance: Record<string, string> = {
   PYTEST_TEMP_DENIED:
@@ -45,7 +47,7 @@ const held = (p: Obj) =>
   !['READY', 'ACCEPTED', 'CANCELLED', 'SUPERSEDED'].includes(p.state)
 const join = path.join
 export class Engine extends Events {
-  factory: any = (...args: any[]) => Reflect.construct(Dsh, args)
+  factory: any = (...args: any[]) => Reflect.apply(this.pool.acquire, this.pool, args)
   busy = false
   route = routing()
   spec(r: Obj, p: Obj): Obj {
@@ -148,6 +150,7 @@ export class Engine extends Events {
       workspace,
       roots,
       goal: a.goal,
+      delivery: { ...this.ctx.config.delivery, ...a.delivery },
       complex,
       maxParallel,
       rev: 0,
@@ -180,6 +183,7 @@ export class Engine extends Events {
     if (desired === 'callback' && r.mode === 'long_wait') r.mode = 'completion'
     fs.mkdirSync(dir, { mode: 0o700 })
     if (legacyData) r.legacyId = this.store.put(r, undefined, 'legacy', legacyData)
+    maintain(this)
     this.runs.set(id, r)
     this.emit(r, undefined, 'created', {}, false)
     return {
@@ -198,7 +202,24 @@ export class Engine extends Events {
   }
   plan(r: Obj, a: Obj) {
     need(!r.discovery || confirmed(r.discovery), 'Review and accept discovery before planning')
-    const draft = a.plan ?? r.draft
+    let draft = a.plan ?? r.draft
+    if (['append_phase', 'patch_phase', 'patch_check'].includes(a.action)) {
+      need(a.expectedRevision === r.rev && r.plan && !a.plan, 'Specify current revision and a patch')
+      draft = structuredClone(r.plan)
+      if (a.action === 'append_phase') draft.phases.push(a.phase)
+      else if (a.action === 'patch_phase') {
+        const item = draft.phases.find((x: Obj) => x.id === a.phaseId)
+        need(
+          item && a.phase && (!a.phase.id || a.phase.id === item.id),
+          'Specify a known phase and patch',
+        )
+        Object.assign(item, a.phase)
+      } else {
+        need(valid(a.checkId) && a.check, 'Specify checkId and check')
+        draft.checks ??= {}
+        draft.checks[a.checkId] = { ...draft.checks[a.checkId], ...a.check }
+      }
+    }
     if (a.action === 'create_draft' || a.action === 'put_phase') {
       if (a.action === 'create_draft')
         r.draft = structuredClone(draft || { requirements: [], phases: [] })
@@ -251,11 +272,26 @@ export class Engine extends Events {
     delete p.pausedFrom
     p.message = null
     const dispatch = uid()
+    p.priorDispatch = p.dispatch
     p.dispatch = dispatch
     p.previous = original
     p.failure = null
     if (p.transferPending) need(p.repairs < 3, 'Repair limit reached')
-    if (p.baseline) return this.launch(r, p, spec, action, text, dispatch)
+    if (p.baseline) {
+      try {
+        const snap = await this.scan(p, spec, true)
+        if (action === 'repair' && p.evidence)
+          need(
+            this.store.load(r.id, p.evidence).fingerprint === fingerprint(snap),
+            'Workspace changed. Recheck before repair.',
+          )
+        attemptRefs(this.store, r, p, spec, snap)
+      } catch (error) {
+        p.dispatch = p.priorDispatch
+        throw error
+      }
+      return this.launch(r, p, spec, action, text, dispatch)
+    }
     // A receipt only confirms a durable queue entry. Delivery remains a separate event.
     p.state = 'PREPARING'
     this.emit(r, p, 'preparing', { action }, false)
@@ -310,6 +346,13 @@ export class Engine extends Events {
       : await scan()
     if (!active()) return
     if (p.id !== 'DISCOVERY') checkBaseline(r.dir, r.plan, spec, snap)
+    r.snapshotPolicy = {
+      maxSnapshotFileMB: this.ctx.config.storage?.maxSnapshotFileMB,
+      maxRunSnapshotMB: this.ctx.config.storage?.maxRunSnapshotMB,
+      minFreeDiskGB: this.ctx.config.storage?.minFreeDiskGB,
+      maxCacheGB: this.ctx.config.storage?.maxCacheGB,
+    }
+    baselineRefs(this.store, r, p, spec, snap)
     p.baseline = this.store.put(r, p, 'baseline', snap)
     await this.launch(r, p, spec, action, text, dispatch)
   }
@@ -329,6 +372,8 @@ export class Engine extends Events {
       dispatch,
       briefId,
       turn: null,
+      commands: [],
+      operations: {},
       report: null,
       pendingReport: null,
       reported: false,
@@ -361,22 +406,32 @@ export class Engine extends Events {
         (t: string, v: any) => this.onFrame(slot, t, v),
         this.route,
       ))
-      await d.open(resume)
-      if (this.slots.get(p.sid) !== slot) throw Error('Startup interrupted')
+      const worker = await d.open(resume)
+      if (worker?.poolStatus) {
+        slot.dsh = worker
+        const pool = (p.stats.pool ??= { cold: 0, hit: 0, fallback: 0, openMs: 0 })
+        pool[worker.poolStatus]++
+        pool.openMs += worker.openMs
+      }
+      if (this.slots.get(p.sid) !== slot) {
+        await slot.dsh.close()
+        throw Error('Startup interrupted')
+      }
       p.state = 'RUNNING'
       this.store.save(r)
       await new Promise<void>((resolve, reject) => {
-        d.prompt(text, (message: string) => {
-          slot.enqueued = true
-          if (repair) {
-            p.repairs++
-            delete p.transferPending
-          }
-          r.sessions[spec.lane] = p.sid
-          p.message = message
-          this.emit(r, p, 'received', { action, repairs: p.repairs }, false)
-          resolve()
-        })
+        slot.dsh
+          .prompt(text, (message: string) => {
+            slot.enqueued = true
+            if (repair) {
+              p.repairs++
+              delete p.transferPending
+            }
+            r.sessions[spec.lane] = p.sid
+            p.message = message
+            this.emit(r, p, 'received', { action, repairs: p.repairs }, false)
+            resolve()
+          })
           .then(() => this.complete(slot))
           .catch((e: any) => {
             this.fail(slot, e)
@@ -405,7 +460,7 @@ export class Engine extends Events {
     p.stats.executionMs = (p.stats.executionMs || 0) + Date.now() - p.startedAt
     p.state = 'VERIFYING'
     this.store.save(r)
-    await this.release(slot)
+    await this.release(slot, true)
     if (p.state === 'VERIFYING') await this.review(r, p, p.runner, true)
   }
   queueReview(r: Obj, p: Obj, override?: Obj) {
@@ -466,6 +521,8 @@ export class Engine extends Events {
       p.stats.verificationMs = (p.stats.verificationMs || 0) + Date.now() - checkStart
       p.stats.checkRetries =
         (p.stats.checkRetries || 0) + evidence.results.filter((v: Obj) => v.attempts?.length > 1).length
+      maintain(this)
+      const review = enrich(this.store, r, p, spec, evidence)
       p.evidence = this.store.put(r, p, 'evidence', { ...evidence, dispatch })
       p.state = evidence.results.some((v: Obj) => v.expired)
         ? 'TIMEOUT'
@@ -475,6 +532,7 @@ export class Engine extends Events {
       const report = r.completion || p.reported ? '' : this.store.load(r.id, p.report)
       p.reported = true
       const summary = {
+        ...review,
         state: p.state,
         reportId: p.report || p.pendingReport,
         evidenceId: p.evidence,
@@ -497,7 +555,7 @@ export class Engine extends Events {
           errors: v.tests?.errors,
           issue: v.issue,
           next: guidance[v.issue],
-          detail: !v.ok ? v.tail?.slice(-420) : undefined,
+          category: v.diagnosis?.category,
           cleanupPending: v.cleanupPending,
           attempts: v.attempts?.length,
           recovered: v.attempts && v.ok ? v.attempts[0].issue : undefined,
@@ -524,6 +582,7 @@ export class Engine extends Events {
           state: p.state,
           error: p.failure,
           drift: e.drift,
+          category: e.drift ? 'WORKSPACE_DRIFT' : 'CHECK_ERROR',
           next: 'Resolve runner or workspace access and retry dsh_review for this same delivery.',
         })
       }
@@ -563,6 +622,7 @@ export class Engine extends Events {
     return { queued: true, id: p.steer, admitted: p.admitted === p.steer }
   }
   async decide(r: Obj, p: Obj, a: Obj) {
+    if (a.defects?.length) a = { ...a, markdown: correction(this.store, r, p, a) }
     if (a.decision === 'repair') {
       need(p.id !== 'DISCOVERY', 'Use supplemental discovery')
       brief(a.markdown, false)
@@ -585,8 +645,11 @@ export class Engine extends Events {
       'Workspace changed. Recheck before deciding.',
     )
     need(a.note?.trim(), 'Describe independent evidence or the defect')
+    if (a.decision === 'accept')
+      need(e.reviewId && e.reviewId === p.reviewId, 'Run dsh_review to refresh legacy evidence')
+    if (a.decision === 'accept') need(e.ok, 'Resolve failed checks or scope violations')
+    const verified = decision(this.store, r, p, a)
     if (a.decision === 'accept') {
-      need(e.ok, 'Resolve failed checks or scope violations')
       if (e.manual)
         need(a.manualEvidence?.trim(), 'Supply independent verification for missing test coverage')
       p.state = 'ACCEPTED'
@@ -596,11 +659,18 @@ export class Engine extends Events {
       p.state = p.id === 'DISCOVERY' ? 'NEEDS_DISCOVERY' : p.repairs >= 3 ? 'TAKEOVER' : 'NEEDS_FIX'
       if (p.state === 'TAKEOVER') p.takeover = true
     } else throw Error('Unknown decision')
+    p.verified = verified
     this.emit(
       r,
       p,
       'decision',
-      { decision: a.decision, note: a.note, manualEvidence: a.manualEvidence, state: p.state },
+      {
+        decision: a.decision,
+        reviewedRisks: a.reviewedRisks,
+        note: a.note,
+        manualEvidence: a.manualEvidence,
+        state: p.state,
+      },
       false,
     )
     if (a.decision === 'reject' && a.markdown && p.state === 'NEEDS_FIX')
@@ -702,30 +772,30 @@ export class Engine extends Events {
       return [...(this.slots.get(p?.sid)?.dsh.questions.values() || [])].map(
         ({ key, method, params }) => ({ key, method, params }),
       )
-    if (a.kind === 'diff') {
-      need(p && p.evidence && !live(p), 'Review evidence first')
-      const file = a.file
-      need(this.store.load(r.id, p!.evidence).changed.includes(file), 'Not in the changed set')
-      const cwd = this.spec(r, p!).cwd
-      const diff = spawnSync(
-        'git',
-        [
-          '-c',
-          'core.fsmonitor=false',
-          'diff',
-          '--no-ext-diff',
-          '--no-textconv',
-          'HEAD',
-          '--',
-          ':(literal)' + file,
-        ],
-        { cwd, windowsHide: true, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
-      )
-      need(
-        diff.status === 0 && diff.stdout,
-        'No tracked HEAD diff. Inspect new files directly and compare with baseline hashes.',
-      )
-      return page(diff.stdout, a.offset)
+    if (
+      [
+        'review',
+        'risk',
+        'symbols',
+        'commands',
+        'diagnostics',
+        'requirements',
+        'assertions',
+        'coverage',
+        'attempt_diff',
+        'run_diff',
+        'diff',
+        'relations',
+      ].includes(a.kind)
+    ) {
+      need(p?.evidence && p.reviewId && !live(p!), 'Review current evidence first')
+      if (a.kind === 'run_diff')
+        need(!this.phases(r).some(live), 'Wait for all phases before run review')
+      const view = evidenceView(this.store, r, p, this.spec(r, p!), a)
+      return {
+        reviewId: p!.reviewId,
+        ...page(typeof view === 'string' ? view : JSON.stringify(view), a.offset),
+      }
     }
     const id =
       a.artifactId ||
@@ -756,7 +826,7 @@ export class Engine extends Events {
         repairs: p.repairs,
         takeover: !!p.takeover,
       })),
-      hostTokens: 'Unavailable unless measured separately by the host.',
+      hostTokens: 'Use dsh_usage for local counters. Refresh after the host turn ends.',
     }
   }
   async finish(r: Obj, a: Obj) {
@@ -777,9 +847,14 @@ export class Engine extends Events {
         'Final workspace changed. Reopen the affected last phase.',
       )
     }
+    await this.pool.sweep(r.dir)
     r.closed = Date.now()
     this.emit(r, undefined, 'finished', { note: a.note }, false)
+    maintain(this)
     save(join(r.dir, 'metrics.json'), this.metrics(r))
+    try {
+      save(join(r.dir, 'usage.json'), await usage(this, r, { detail: 'full' }))
+    } catch {}
     save(join(r.dir, 'manifest.json'), { ...this.status(r), artifacts: this.store.list(r.id) })
     return {
       state: 'DONE',
@@ -790,7 +865,23 @@ export class Engine extends Events {
     }
   }
   // Persist mutation receipts before suspending the client. A lost connection never repeats delivery.
+  cacheStats(r: Obj) {
+    return storage(this, { action: 'stats', runId: r.id })
+  }
   async handle(name: string, a: Obj, signal?: AbortSignal) {
+    const out = await this.collectResult(name, a, signal)
+    const run = this.runs.get(a.runId || out.runId)
+    if (run && name !== 'usage') {
+      const calls = (run.toolMetrics ??= {})
+      const value = (calls[name] ??= { count: 0, chars: 0, inputChars: 0 })
+      value.count++
+      value.inputChars += JSON.stringify(a).length
+      value.chars += JSON.stringify(out).length
+      this.store.save(run)
+    }
+    return out
+  }
+  async collectResult(name: string, a: Obj, signal?: AbortSignal) {
     const out = await this.call(name, a, signal)
     const r = this.runs.get(a.runId)
     if (
@@ -820,11 +911,14 @@ export class Engine extends Events {
           .slice(-15)
           .map((r) => ({ id: r.id, state: this.status(r).state, created: r.created })),
       }
-    if (name !== 'begin' && !r) throw Error('Unknown run in this thread')
+    if (name === 'compare') return compareIds(a)
+    if (name === 'storage' && ['stats', 'preview_cleanup'].includes(a.action)) return storage(this, a)
+    if (name !== 'begin' && name !== 'storage' && !r) throw Error('Unknown run in this thread')
     if (r && a.ackThrough != null && a.ackThrough !== 0) {
       this.store.ack(r.id, a.ackThrough)
       this.schedule(r)
     }
+    if (name === 'usage') return usage(this, r!, a)
     if (name === 'wait') return this.wait(r!, a, signal)
     if (name === 'status') return this.status(r!)
     if (name === 'read') return this.read(r!, a)
@@ -844,7 +938,12 @@ export class Engine extends Events {
     if (prior) return prior
     if (!interrupt) this.busy = true
     try {
-      const out = name === 'begin' ? await this.begin(a) : await this.mutate(r!, name, a)
+      const out =
+        name === 'storage'
+          ? storage(this, a)
+          : name === 'begin'
+            ? await this.begin(a)
+            : await this.mutate(r!, name, a)
       this.store.remember(key, hash, out)
       return out
     } finally {
@@ -944,6 +1043,8 @@ export class Engine extends Events {
     // One durable state transition. The successor retains the original baseline, checks and repair budget.
     const planId = this.store.put(r, undefined, 'plans', checked)
     const b = this.store.put(r, combined, 'briefs', combined.markdown)
+    const transferred: any = {}
+    baselineRefs(this.store, r, transferred, combined, this.store.load(r.id, old.baseline))
     const p: Obj = {
       ...phaseState(combined),
       origin: old.origin || old.id,
@@ -952,6 +1053,7 @@ export class Engine extends Events {
       repairs: old.repairs,
       runner: old.runner,
       baseline: old.baseline,
+      initial: { ...transferred.initial, ...old.initial },
       briefId: b,
     }
     Object.assign(old, { state: 'SUPERSEDED', successor: p.id })
@@ -972,7 +1074,12 @@ export class Engine extends Events {
     if (name === 'plan') {
       if (a.action === 'supersede') return this.supersede(r, a)
       if (a.dispatch)
-        need(['submit', 'commit', 'revise'].includes(a.action), 'Dispatch requires a committed plan')
+        need(
+          ['submit', 'commit', 'revise', 'append_phase', 'patch_phase', 'patch_check'].includes(
+            a.action,
+          ),
+          'Dispatch requires a committed plan',
+        )
       const result = this.plan(r, a)
       if (!a.dispatch) return result
       return this.chain(r, a.dispatch)

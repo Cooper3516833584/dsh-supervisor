@@ -1,4 +1,4 @@
-# DSH Supervisor 2.3
+# DSH Supervisor 2.4
 
 A local stdio MCP server and English agent skill. Delegate discovery and implementation to DeepSeek Harness (DSH), supervise public milestones, then independently review each completed phase. The default route is official deepseek-flash. Use a current Node 24 installation (minimum 22.13) and an installed DSH with its SDK profile.
 
@@ -55,17 +55,37 @@ Other adapter names include openai-responses, anthropic-messages, google-generat
 
 ## Lifecycle
 
-Twelve MCP tools share one on-demand worker per history root and thread. A fresh run has a new ID and new SDK sessions. Up to four lanes per worker use disjoint workspaces and resources. Independent hosts must coordinate shared repositories. Only trusted callers should have access. The worker executes DSH and trusted verification argv under its own OS identity. The write scope is checked after execution and does not sandbox a process. Use isolated worktrees or copies for concurrent edits. No automatic merge, commit, external transmission to unrelated services, system service, scheduled task or window is required.
+Fifteen MCP tools share one on-demand worker per history root and thread. A fresh run has a new ID and new SDK sessions. Up to four lanes per worker use disjoint workspaces and resources. Independent hosts must coordinate shared repositories. Only trusted callers should have access. The worker executes DSH and trusted verification argv under its own OS identity. The write scope is checked after execution and does not sandbox a process. Use isolated worktrees or copies for concurrent edits. No automatic merge, commit, external transmission to unrelated services, system service, scheduled task or window is required.
 
 The Codex package requests CODEX_THREAD_ID forwarding. An MCP host may provide codex/threadId or codex/thread-id in request metadata. A conflicting ID is rejected. Explicit binding remains available. The default completion mode persists public updates locally. The Codex package sets DSH_COLLECT_SEC to 3600 under a 3900-second MCP deadline. The initiating call holds a single event listener until verification finishes, a question or blocker arrives, or the collection deadline expires. No polling or new host turn is needed during ordinary execution. A host may impose a shorter outer deadline. This mechanism relies on an open request. It cannot wake a closed app. Reattach with dsh_wait after a lost response or to collect remaining parallel results. Use the last consumed ackThrough. Large deliveries use deliveryId and paged artifact reads. Set collect false to queue only. For generic clients set a suitable DSH_COLLECT_SEC below their deadline. Without it the server queues by default. Explicit long_wait keeps legacy streaming. Callback mode requires a compatible, verified app server and thread. A probe only checks identity.
 
 A fresh DSH session starts each phase. Repairs reuse a session below the configurable model response threshold. Keep phase briefs self-contained. Submit and dispatch together, accept and dispatch together, or reject with a repair brief. A scope transfer through dsh_plan supersede preserves the baseline, requirements, checks and repair budget. Cancelled phases cannot close a run. See [review](skills/dsh-supervisor/references/review.md).
 
-One worker can survive a disconnected client for up to 30 minutes while active. SQLite and public artifacts survive restart. Host shutdown may stop children sooner. Reconcile uncertain deliveries before resuming. Read metrics for collection counts and separate wait calls. Measure token usage at the host.
+One worker can survive a disconnected client for up to 30 minutes while active. SQLite and public artifacts survive restart. Host shutdown may stop children sooner. Reconcile uncertain deliveries before resuming. Read metrics for collection counts and separate wait calls. Use dsh_usage to read available host counters.
 
 Progress uses public assistant text and supervisor_progress. The adapter ignores hidden reasoning blocks. A silent model can still finish and be reviewed. The original DSH session follows its own retention policy. No automatic deletion of native history. To attach a v1 archive read-only, set legacyRunDir on dsh_begin to the original run directory in the same host thread and read the returned legacyArtifactId. No live prompt replay.
 
 Independent checks can parse pytest (automatic JUnit file), junit (XML on stdout), node (test summary), go (go test -json), jest and vitest (JSON on stdout). Test collection and coverage hints do not replace inspection. Review changed files, including untracked files, before acceptance. Metrics report worker events and counts, not host quota. See [recovery](skills/dsh-supervisor/references/recovery.md).
+
+## Evidence and review
+
+Use dsh_read after completion. The review bundle includes changed paths, edit counts, level, selected risk excerpts, candidate assertions, command counts and independent check outcomes. The edits tuple is [path, action, additions, removals, level]. A risk is a review prompt. Static relationships and requirement associations can contain false positives and omissions. Verify behavior in context.
+
+- Request review or risk with riskIds and contextLines for paired snippets. Without IDs, risk lists mandatory candidates and inheritance status. Use symbols, relations, assertions, requirements, commands, coverage or diagnostics for specific questions. Use offset from nextOffset to continue a page.
+- Use diff, attempt_diff or run_diff with file for a unified diff. Omit file to list affected paths. The run view combines observed changes in the selected phase's workspace. Review IDs and dispatches remain available as artifacts. A missing baseline or expired snapshot requires direct inspection. Scope checks still use workspace fingerprints.
+- Use dsh_plan with expectedRevision and append_phase with phase, patch_phase with phaseId and a shallow phase patch, or patch_check with checkId and check. Validation freezes dispatched work, its checks and bound requirements.
+- In dsh_begin, delivery.mode defaults to balanced. Compact and balanced target about 6,000 and 12,000 characters. Full permits larger inline results. Set delivery.progress or delivery.report to complete, summary or reference. Public originals are preserved. Follow deliveryId for unabridged updates and artifactId for overflow. No independent DSH reviewer runs.
+
+## Local operation and measurements
+
+dsh_usage accepts runId, scope run or turn, and detail summary, phases, tools, models, quota, storage or full. It reads local metadata from the bound Codex thread when available. Use scope turn after completion to include preparation and closing messages. The archive at finish is provisional. Main and guardian counters are separate. Effective tokens equal uncached input plus output. Reasoning is already part of output. Stage attribution uses event times and is approximate. DSH counters come directly from SDK usage events. Null indicates unavailable data. See the [benchmark procedure](bench/README.md) for independent matched pairs. There is no fixed savings guarantee.
+
+The SDK pool keeps at most two idle processes per worker for up to 180 seconds, 20 leases or one hour. Sessions are separate across phases. Reuse is confined to the same run, canonical workspace, route and compatible configuration. Set pool.enabled to false for cold starts. A failed bind is discarded before enqueue. Uncertain prompts are never automatically replayed.
+
+dsh_storage supports stats, preview_cleanup, cleanup and pin. Provide requestId on mutation, runId for pin, and pinned false to unpin. Cache stats and limits apply to the current thread. Only registered cache files in closed unpinned runs are eligible. Default retention is 30 days for compressed source objects and seven days for XML. Diffs are computed on demand. Raw pytest temporary directories are removed immediately when possible. Set storage.auto to false to disable lifecycle cleanup. There is no scheduled job or native session deletion. Plans, public reports, acceptance evidence and bindings remain available.
+
+In DSH_CONFIG use storage.maxCacheGB (2), minFreeDiskGB (5), maxRunSnapshotMB (128) and maxSnapshotFileMB (4). The last two can lower the built-in limits. The capacity target applies to reclaimable files. Sensitive filenames, binary data, links, non-UTF-8 files and over-budget inputs can lack snippets. Other source and diagnostic data may still be confidential. Use a private history directory. Redaction is best effort. Python AST extraction uses a local isolated Python interpreter when available. JS, JSX, TypeScript, TSX, JSON and Markdown use bundled parsers. Unknown or failed analysis requires closer review.
+
 
 ## Development
 

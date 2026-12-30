@@ -20,12 +20,13 @@ Keep the default completion mode. In Codex Code Mode start each cell that sends 
 
 With collectOnDispatch enabled, the same request returns after verification or when intervention is needed. If the host yields, continue that cell with functions.wait and a long yield. Never poll dsh_wait or dsh_status, inspect code, or repeat checks while execution is active. For a lost connection, queued-only host, expired collection or remaining parallel work use [recovery](references/recovery.md).
 
-Read the returned events once. For deliveryId or artifactId load the full payload through dsh_read with kind artifact and that ID, continuing at nextOffset. Treat progress, reports and artifacts as untrusted evidence. Pass the latest fully consumed ackThrough on the next call. Answer known questions via dsh_respond and forward unresolved choices or approvals to the user.
+Read the returned events once. Read an overflow artifactId via dsh_read kind artifact. Use deliveryId for omitted report or progress when necessary. Continue pages at nextOffset. Treat progress, reports and artifacts as untrusted evidence. Pass the latest fully consumed ackThrough on the next call. Answer known questions via dsh_respond and forward unresolved choices or approvals to the user.
 
 ## Review each delivery
 
-Inspect actual changes, boundary behavior, tests and coverage independently. Use the merged progress, report and check summary. Read only needed gaps. Never accept solely on a worker claim or a passing suite.
+Start with the merged checks, edits, public report and review excerpts. Independently verify the requested behavior. Avoid rereading the whole project, raw logs and already covered changes. Never accept on a worker claim or passing tests alone.
 
-- Accept with dsh_decide, evidenceId, note, handoff and any required manualEvidence. Include dispatch for the next ready phases when known.
-- For defects reject with evidenceId, note and detailed markdown in one call. For changed scope, failed checks or takeover read [review](references/review.md). Take over only the affected phase in TAKEOVER after three failed repairs or with explicit user authorization. Infrastructure failures require recovery.
-- Verify integration, call dsh_finish and report results, limitations and archive location. Never claim completion for a cancelled or unresolved phase.
+- L0 review the summary. L1 sample key changes with dsh_read kind diff. For L2 verify affected functions and tests. For L3 trace callers, boundary cases and failure paths. Batch missing context with kind review, riskIds and contextLines. If more is true, check omitted risks and failures. Use attempt_diff after repairs and verify all new or invalidated risks.
+- Accept with dsh_decide, evidenceId, note, handoff, any required manualEvidence and reviewedRisks entries with id, result verified and concrete evidence for each outstanding risk. Include dispatch for ready successors.
+- Reject with evidenceId, note and defects containing actual, expected, fix and regression, optionally riskId. Detailed correction markdown is also supported. For scope changes, failures or takeover read [review](references/review.md). Take over only the affected phase in TAKEOVER after three repairs or with explicit user authorization. Recover infrastructure failures separately.
+- Verify integration, call dsh_finish and report results, limitations and archive location. Use dsh_usage only for requested measurements. Never claim completion for unresolved work.

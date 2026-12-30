@@ -16,6 +16,7 @@ const res = await build({
     js: '#!/usr/bin/env node\nimport {createRequire} from "node:module";const require=createRequire(import.meta.url);',
   },
 })
+fs.copyFileSync('src/usage.mjs', 'dist/usage.mjs')
 fs.copyFileSync('src/snapshot-worker.mjs', 'dist/snapshot-worker.mjs')
 fs.copyFileSync('src/dsh/bridge.mjs', 'dist/bridge.mjs')
 fs.chmodSync('dist/server.js', 0o755)

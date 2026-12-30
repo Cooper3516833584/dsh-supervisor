@@ -1,6 +1,6 @@
 {
   "name": "dsh-supervisor",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
@@ -16,7 +16,9 @@
     "test:live": "node tests/sdk.mjs --live"
   },
   "dependencies": {
+    "@babel/parser": "^7.29.21",
     "@modelcontextprotocol/sdk": "^1.25.0",
+    "diff": "^8.0.4",
     "fast-xml-parser": "^5.5.0",
     "ws": "^8.18.0",
     "zod": "^4.2.0"
@@ -30,6 +32,7 @@
   },
   "files": [
     "dist",
+    "bench",
     "skills",
     ".mcp.json",
     ".codex-plugin",

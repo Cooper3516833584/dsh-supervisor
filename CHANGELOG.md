@@ -1,3 +1,10 @@
+# 2.4.0
+
+- Add scope-aware snapshots, phase and repair diffs, syntax analysis, risk-gated acceptance, targeted review pages and concise defect-driven repairs.
+- Support incremental plans, configurable delivery and failure diagnosis with identity-preserving pytest comparisons.
+- Add dsh_usage, dsh_compare, an isolated paired benchmark CLI and dsh_storage with cache retention and pinning.
+- Reuse compatible SDK processes with fresh phase sessions, guarded bindings and bounded idle lifetimes. Preserve the official Flash default and completion-driven collection.
+
 # 2.3.0
 
 - Collect public progress, final report and check evidence on the initiating MCP request. Surface questions and interruptions immediately. Keep disconnected delivery recoverable.

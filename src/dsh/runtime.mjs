@@ -9,6 +9,7 @@ export class Dsh {
     this.pending = new Map()
     this.questions = new Map()
     this.seq = 0
+    this.lease = randomUUID()
   }
   fail(error) {
     if (this.dead) return
@@ -52,6 +53,7 @@ export class Dsh {
     fs.writeFileSync(patch, JSON.stringify([...this.route.patches, { insert: entries }]))
     const env = {
       ...process.env,
+      DSH_SUPERVISOR_LEASE: this.lease,
       DSH_SUPERVISOR_SESSION: this.sid,
       DSH_SUPERVISOR_SOCKET: address,
       DSH_SUPERVISOR_TOKEN: token,
@@ -96,7 +98,10 @@ export class Dsh {
     })
     await deadline(Promise.all([init, ready]), 45000, 'dsh startup/bridge')
 
-    if (resume) {
+    if (resume) await this.restore()
+  }
+  async restore() {
+    {
       await deadline(this.rpc('session/resume', { sessionId: this.sid }), 30000, 'Resume')
       const result = await this.rpc('session/working-directory/get', { sessionId: this.sid })
       need(fs.realpathSync(result.cwd) === fs.realpathSync(this.cwd), 'Resume directory mismatch')
@@ -112,7 +117,10 @@ export class Dsh {
   frame({ id, method, params, result, error }) {
     if (!method) return this.settle(id, result, error)
     if (id != null) {
-      if (!['user-question/ask', 'approval/request'].includes(method))
+      if (
+        (params?.sessionId && params.sessionId !== this.sid) ||
+        !['user-question/ask', 'approval/request'].includes(method)
+      )
         return send(this.proc.stdin, {
           jsonrpc: '2.0',
           id,
@@ -123,7 +131,7 @@ export class Dsh {
       this.handle('request', key)
       return
     }
-    if (method === 'user-question.cancelled') {
+    if (method === 'user-question.cancelled' && this.questions.has(params.requestId)) {
       this.questions.delete(params.requestId)
       this.handle('cancelled', params.requestId)
     }
@@ -169,7 +177,11 @@ export class Dsh {
     return this.request(this.proc.stdin, { jsonrpc: '2.0', method, params })
   }
   control(op, args = {}) {
-    return deadline(this.request(this.bridge, { op, ...args }), 8000, op)
+    return deadline(
+      this.request(this.bridge, { op, sid: this.sid, lease: this.lease, ...args }),
+      8000,
+      op,
+    )
   }
   async prompt(text, receipt) {
     const result = await deadline(
@@ -184,6 +196,7 @@ export class Dsh {
     await this.rpc('session/wait', { sessionId: this.sid })
   }
   async close() {
+    if (this.replacement) return this.replacement.close()
     this.closing = true
     if (!this.dead && this.proc)
       await deadline(this.rpc('shutdown', {}), 8000, 'Shutdown').catch(() => {})

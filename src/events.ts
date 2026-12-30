@@ -1,3 +1,6 @@
+import { Pool } from './dsh/pool.mjs'
+import { observe } from './evidence.mjs'
+import { maintain } from './cache.mjs'
 import { pytestTempDenied } from './results.js'
 import { EventEmitter } from 'node:events'
 import { codexCallback } from './callbacks/callback.mjs'
@@ -9,6 +12,7 @@ export const live = (p: Obj) =>
   ['PREPARING', 'STARTING', 'RUNNING', 'QUESTION', 'VERIFYING', 'STOPPING'].includes(p.state)
 const pauseStates = ['PAUSED', 'CANCELLED', 'RECOVERY_REQUIRED', 'API_ERROR', 'RUNTIME_ERROR']
 export class Events {
+  pool: Pool
   runs = new Map<string, Obj>()
   slots = new Map<string, Obj>()
   wake = new EventEmitter()
@@ -19,6 +23,7 @@ export class Events {
     public store: Store,
     public ctx: Obj,
   ) {
+    this.pool = new Pool(ctx.config.pool)
     for (const r of store.all()) {
       this.runs.set(r.id, r)
       for (const p of this.phases(r))
@@ -29,6 +34,7 @@ export class Events {
           })
         }
     }
+    maintain(this)
   }
   phases(r: Obj): Obj[] {
     return [...(r.discovery ? [r.discovery] : []), ...Object.values<Obj>(r.phases)]
@@ -46,15 +52,59 @@ export class Events {
         progress: this.store.publicUpdates(r.id, p.id, p.dispatch),
         report: reportId ? this.store.load(r.id, reportId) : undefined,
       }
-      if (JSON.stringify(bundle).length <= 10000) Object.assign(data, bundle)
-      else data.deliveryId = this.store.put(r, p, 'deliveries', bundle)
+      const opts = r.delivery || {}
+      const inline: any = { ...bundle }
+      let ref = false
+      for (const k of ['progress', 'report']) {
+        if (opts[k] === 'reference') {
+          delete inline[k]
+          ref = true
+        }
+        if (opts[k] === 'summary' && inline[k]) {
+          inline[k] = k === 'report' ? inline[k].slice(0, 600) : inline[k].slice(-2)
+          ref = true
+        }
+      }
+      const limit = opts.mode === 'compact' ? 6000 : opts.mode === 'full' ? 48000 : 12000
+      if (
+        JSON.stringify(inline).length <= limit - 2000 &&
+        JSON.stringify(data).length + JSON.stringify(inline).length <= limit
+      )
+        Object.assign(data, inline)
+      else ref = true
+      if (ref) {
+        data.deliveryId = this.store.put(r, p, 'deliveries', bundle)
+        data.completeDeliveryAvailable = true
+      }
       if (reportId) p.bundleSent = p.dispatch
     }
     if (
       JSON.stringify(data).length >
-      (r.completion && kind !== 'progress' ? 15000 : kind === 'review_ready' ? 4800 : 2400)
+      (r.completion && kind !== 'progress'
+        ? r.delivery?.mode === 'full'
+          ? 50000
+          : r.delivery?.mode === 'compact'
+            ? 6500
+            : 15000
+        : kind === 'review_ready'
+          ? 4800
+          : 2400)
     )
       data = {
+        ...(kind === 'review_ready'
+          ? {
+              state: data.state,
+              ok: data.ok,
+              reportId: data.reportId,
+              evidenceId: data.evidenceId,
+              reviewId: data.reviewId,
+              deliveryId: data.deliveryId,
+              requiredCount: data.requiredCount,
+              outside: data.outside,
+              failedChecks: data.checks.filter((x: Obj) => !x.ok).length,
+              more: true,
+            }
+          : {}),
         artifactId: this.store.put(r, p, 'payload', data),
         notice: 'Read the full event payload with dsh_read.',
       }
@@ -310,6 +360,24 @@ export class Events {
     }
     if (k === 'assistant/message') {
       p.stats.models++
+      if (d.usage || d.message.usage) {
+        const usage = d.usage || d.message.usage
+        const totals = (p.stats.tokens ??= { samples: 0 })
+        totals.samples++
+        totals.counts ??= {}
+        for (const key of [
+          'inputTokens',
+          'cacheReadTokens',
+          'cacheWriteTokens',
+          'outputTokens',
+          'reasoningTokens',
+          'totalTokens',
+        ])
+          if (Number.isSafeInteger(usage[key])) {
+            totals[key] = (totals[key] ?? 0) + usage[key]
+            totals.counts[key] = (totals.counts[key] ?? 0) + 1
+          }
+      }
       const text = d.message.content
         .filter((b: Obj) => b.type === 'text' && typeof b.text === 'string')
         .map((b: Obj) => b.text)
@@ -336,6 +404,7 @@ export class Events {
       }
     }
     const resultId = d.message?.toolCallId ?? d.message?.source?.callId ?? d.callId
+    observe(slot, k, d, resultId)
     if (k === 'tool/call' || k === 'tool/result') this.watchTemp(slot, k, d, resultId)
     if (k === 'tool/result' && slot.calls.has(resultId)) {
       const update = slot.calls.get(resultId)
@@ -368,6 +437,7 @@ export class Events {
     }
   }
   tick() {
+    void this.pool.sweep()
     for (const slot of this.slots.values()) {
       const { r, p } = slot
       if (p.state !== 'RUNNING') continue
@@ -415,8 +485,8 @@ export class Events {
     this.emit(r, p, 'interrupted', { state: p.state, error: p.failure, received: !!slot.enqueued })
     void this.release(slot)
   }
-  async release(slot: Obj) {
+  async release(slot: Obj, reuse = false) {
     if (this.slots.get(slot.p.sid) === slot) this.slots.delete(slot.p.sid)
-    await slot.dsh.close().catch(() => {})
+    await (reuse ? this.pool.release(slot.dsh) : slot.dsh.close()).catch(() => {})
   }
 }

@@ -7,9 +7,11 @@ export const inject = ['agents', 'tools']
 export function apply(ctx) {
   const {
     DSH_SUPERVISOR_SOCKET: address,
-    DSH_SUPERVISOR_SESSION: sid,
+    DSH_SUPERVISOR_SESSION: initial,
     DSH_SUPERVISOR_TOKEN: token,
   } = process.env
+  let sid = initial,
+    lease = process.env.DSH_SUPERVISOR_LEASE
   if (!address || !sid || !token) throw Error('Missing supervisor channel')
   const socket = net.createConnection(address)
   const send = (obj) => {
@@ -50,7 +52,17 @@ export function apply(ctx) {
     let req
     try {
       req = JSON.parse(line)
+      if (req.sid !== sid || req.lease !== lease) throw Error('STALE_LEASE')
       const agent = ctx.agents.get(sid)
+      if (req.op === 'bind') {
+        if (turn != null || agent?.status === 'running' || !req.next || !req.nextLease)
+          throw Error('BUSY')
+        sid = req.next
+        lease = req.nextLease
+        process.env.DSH_SUPERVISOR_SESSION = sid
+        send({ id: req.id, bound: sid, lease })
+        return
+      }
       if (!agent || turn == null || agent.status !== 'running' || turn !== req.turn)
         throw Error('STALE_TURN')
       if (req.op === 'steer' && req.text?.trim()) {

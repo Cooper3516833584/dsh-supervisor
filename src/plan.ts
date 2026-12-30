@@ -49,6 +49,19 @@ export function planFor(r: Obj, input: Obj) {
   const covered = new Set<string>()
   for (const p of plan.phases) {
     need(valid(p.id) && p.id !== 'DISCOVERY', 'Invalid phase ID')
+    if (p.risks)
+      need(
+        Array.isArray(p.risks) &&
+          p.risks.every(
+            (x: Obj) =>
+              typeof x.file === 'string' &&
+              x.reason?.trim() &&
+              [2, 3].includes(x.level ?? 3) &&
+              Number.isSafeInteger(x.line ?? 1) &&
+              (x.line ?? 1) > 0,
+          ),
+        'Declare risks with file, reason, optional line and level 2 or 3',
+      )
     brief(p.markdown, r.complex)
     need(
       p.acceptance?.length && p.acceptance.every((v: string) => v.trim()),

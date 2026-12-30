@@ -572,3 +572,108 @@ test('interrupted collector leaves delivery intact and can reattach once', async
   assert.equal((await pending).events[0].kind, 'review_ready')
   assert.equal(r.phases.A.repairs, 0)
 })
+
+test('review gates, snapshots, delta repair, pin and cache expiry', async (t) => {
+  const { call, r, complete, dispatch, store, frame } = await setup(t, {
+    delivery: { mode: 'compact', progress: 'reference' },
+  })
+  const file = path.join(r.workspace, 'a.js')
+  fs.writeFileSync(file, 'function original() {return 1}\n')
+  const input = structuredClone(plan)
+  input.checks = { unit: { argv: [process.execPath, '-e', 'process.exit(0)'] } }
+  input.phases[0].checks = ['unit']
+  input.phases[0].writes.push('extra.md')
+  await call('plan', { action: 'submit', plan: input })
+  await dispatch()
+  const read = (kind, args = {}) => call('read', { kind, ...args }).then((v) => v.text)
+  await assert.rejects(read('diff', { file: 'a.js' }))
+  fs.writeFileSync(file, 'async function cache() {return 2}\n')
+  frame('tool/call', { name: 'shell', callId: 's', arguments: { command: 'python --token=private' } })
+  frame('tool/result', { callId: 's', isError: true })
+  await complete()
+  const p = r.phases.A
+  assert.equal(p.state, 'REVIEW', p.failure)
+  assert.match(await read('diff', { file: 'a.js' }), /-function original/)
+  const commands = JSON.parse(await read('commands'))
+  assert.equal(commands[0].exit, null)
+  assert(!JSON.stringify(commands).includes('private'))
+  const risks = JSON.parse(await read('risk'))
+  assert.equal(risks[0].level, 2)
+  assert.match(await read('risk', { riskIds: [risks[0].id] }), /function cache/)
+  const a = { decision: 'accept', note: 'Independent review', evidenceId: p.evidence }
+  await assert.rejects(call('decide', a), /mandatory/)
+  const reviewedRisks = risks.map((v) => ({
+    id: v.id,
+    result: 'verified',
+    evidence: 'Inspected cache return value',
+  }))
+  await call('decide', {
+    ...a,
+    decision: 'reject',
+    reviewedRisks,
+    defects: [
+      { actual: 'docs absent', expected: 'docs', fix: 'add example', regression: 'verify example' },
+    ],
+  })
+  fs.writeFileSync(path.join(r.workspace, 'extra.md'), '# Title\n')
+  await complete()
+  assert.deepEqual(JSON.parse(await read('attempt_diff')), ['extra.md'])
+  assert.match(await read('run_diff', { file: 'a.js' }), /original/)
+  assert(JSON.parse(await read('risk')).every((x) => x.inherited))
+  await call('decide', { ...a, evidenceId: p.evidence })
+  await call('finish', { note: 'Done' })
+  const { storage } = await import('../.build/cache.mjs')
+  const engine = { store, runs: new Map([[r.id, r]]), ctx: { config: { storage: { snapshotDays: 0 } } } }
+  await call('storage', { action: 'pin', pinned: true })
+  assert.equal(storage(engine, { action: 'cleanup' }).removed.count, 0)
+  await call('storage', { action: 'pin', pinned: false })
+  assert(storage(engine, { action: 'preview_cleanup' }).eligible.count > 0)
+  assert(storage(engine, { action: 'cleanup' }).removed.count > 0)
+  await assert.rejects(read('diff', { file: 'a.js' }), /expired/)
+  assert.match(await read('report'), /Final report/)
+  assert.match(fs.readFileSync(file, 'utf8'), /cache/)
+})
+test('patch actions require revision and preserve frozen checks', async (t) => {
+  const { call, submit, r } = await setup(t, {
+    complexity: 'complex',
+    discovery: 'skip',
+    knownFacts: 'Fixture',
+  })
+  await submit()
+  await assert.rejects(call('plan', { action: 'patch_phase', phase: { manual: 'revised' } }))
+  await call('plan', {
+    action: 'patch_check',
+    checkId: 'unit',
+    check: { argv: [process.execPath, '-v'] },
+    expectedRevision: 1,
+  })
+  await call('plan', { action: 'patch_phase', phase: { checks: ['unit'] }, expectedRevision: 2 })
+  await call('plan', {
+    action: 'append_phase',
+    phase: { ...plan.phases[0], id: 'B', after: ['A'] },
+    expectedRevision: 3,
+  })
+  await call('dispatch', { expectedRevision: 4, phases: ['A'] })
+  await call('control', { action: 'cancel' })
+  await assert.rejects(
+    call('plan', {
+      action: 'patch_check',
+      expectedRevision: 4,
+      checkId: 'unit',
+      check: { argv: ['other'] },
+    }),
+    /rewrite/,
+  )
+  assert.equal(r.rev, 4)
+})
+test('restricted snapshot cannot expose credentials or bypass manual review', async (t) => {
+  const { call, complete, dispatch, r } = await setup(t)
+  const input = structuredClone(plan)
+  input.phases[0].writes = ['.env']
+  await call('plan', { action: 'submit', plan: input })
+  await dispatch()
+  fs.writeFileSync(path.join(r.workspace, '.env'), 'SECRET=fixture')
+  await complete()
+  await assert.rejects(call('read', { kind: 'diff', file: '.env' }), /unavailable/)
+  assert.equal(JSON.parse((await call('read', { kind: 'risk' })).text)[0].level, 2)
+})

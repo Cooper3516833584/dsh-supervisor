@@ -12,6 +12,7 @@ for (const f of [
   '.mcp.json',
   '.codex-plugin',
   'dist',
+  'bench',
   'skills',
   'THIRD_PARTY_NOTICES.md',
   'README.md',

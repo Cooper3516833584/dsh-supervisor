@@ -29,6 +29,8 @@ if (live) {
   if (process.argv.includes('--configured')) {
     assert(process.env.DSH_CONFIG)
     env.DSH_CONFIG = process.env.DSH_CONFIG
+    env.DSH_HOME = path.join(root, 'home')
+    fs.mkdirSync(env.DSH_HOME)
   } else env.DSH_MODEL = 'deepseek-flash'
   fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({ type: 'commonjs' }))
   fs.writeFileSync(path.join(workspace, 'format.js'), 'module.exports = function format(s) { return s }')
@@ -61,7 +63,7 @@ const call = async (name, args = {}) => {
       arguments: {
         runId,
         ackThrough,
-        ...(!['wait', 'status', 'read'].includes(name) ? { requestId: randomUUID() } : {}),
+        ...(!['wait', 'status', 'read', 'usage'].includes(name) ? { requestId: randomUUID() } : {}),
         ...args,
       },
     },
@@ -76,7 +78,7 @@ const call = async (name, args = {}) => {
 try {
   console.log('Isolated test:', root, live ? 'live isolated check' : 'local fixture')
   await client.connect(transport)
-  assert.equal((await client.listTools()).tools.length, 12)
+  assert.equal((await client.listTools()).tools.length, 15)
   const init = await call('begin', {
     goal: 'Test a single local fixture. Do not access any other directory, network or services.',
     workspace,
@@ -194,6 +196,11 @@ try {
   if (!live) assert(repaired)
   const m = await call('read', { kind: 'metrics' })
   assert.equal(m.waits, undefined)
+  const stats = await call('usage', { detail: 'full' })
+  const hit = stats.phases.phases.find((x) => x.id === 'A').pool.hit
+  console.log('Pool hits', hit, 'DSH usage', stats.dsh)
+  if (!live) assert.equal(hit, 2)
+  if (live) assert(stats.dsh.totalTokens > 0)
   console.log('Merged progress:', progress, 'collections:', m.collections.calls, 'standalone waits: 0')
   console.log(await call('finish', { note: 'Isolated verification passed.' }))
 } catch (error) {
