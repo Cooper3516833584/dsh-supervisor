@@ -69,6 +69,7 @@ export async function collect(thread, opts = {}) {
     turn,
     scope = 'run',
     markers = [],
+    runId,
     sessions = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'),
   } = opts
   const file = findSession(sessions, thread)
@@ -77,6 +78,8 @@ export async function collect(thread, opts = {}) {
     limits = [],
     turns = new Map(),
     seen = new Set()
+  const visibleCalls = new Set(),
+    visibleResults = new Map()
   let active = '',
     invalid = 0
   const input = fs.createReadStream(file, { encoding: 'utf8' })
@@ -84,7 +87,8 @@ export async function collect(thread, opts = {}) {
     if (
       !line.includes('token_usage_record') &&
       !line.includes('event_msg') &&
-      !line.includes('turn_context')
+      !line.includes('turn_context') &&
+      !(runId && line.includes('response_item') && line.includes('function_call'))
     )
       continue
     let x
@@ -97,6 +101,19 @@ export async function collect(thread, opts = {}) {
     const p = x.payload,
       t = Date.parse(x.timestamp)
     if (!p || !Number.isFinite(t)) continue
+    if (runId && x.type === 'response_item' && p.call_id) {
+      if (p.type === 'function_call' && /^dsh_|^mcp__dsh[-_]supervisor__dsh_/.test(p.name || '')) {
+        try {
+          if (JSON.parse(p.arguments).runId === runId) visibleCalls.add(p.call_id)
+        } catch {}
+      }
+      if (
+        p.type === 'function_call_output' &&
+        visibleCalls.has(p.call_id) &&
+        typeof p.output === 'string'
+      )
+        visibleResults.set(p.call_id, p.output.length)
+    }
     if (
       x.type === 'turn_context' ||
       (x.type === 'event_msg' && ['task_started', 'task_complete', 'turn_aborted'].includes(p.type))
@@ -174,12 +191,19 @@ export async function collect(thread, opts = {}) {
   return {
     workspaceHash: selected.length === 1 ? turns.get(selected[0])?.workspaceHash : undefined,
     available: !!main.length,
+    hostVisibleCharacters: visibleResults.size
+      ? [...visibleResults.values()].reduce((x, y) => x + y, 0)
+      : null,
+    visibleToolResults: visibleResults.size,
     complete,
     invalid,
     turns: selected.length,
     start: Number.isFinite(lo) ? lo : null,
     end: complete ? hi : null,
     efforts: [...new Set(selected.map((id) => turns.get(id)?.effort || 'unknown'))],
+    turnTotal: full ? aggregate(main) : undefined,
+    beforeBegin: full ? aggregate(main.filter((x) => x.t < start)) : undefined,
+    afterFinish: full ? aggregate(main.filter((x) => x.t > end)) : undefined,
     runWindow: {
       start,
       end,
@@ -225,6 +249,7 @@ export async function usage(engine, r, a) {
   let host
   try {
     host = await collect(engine.ctx.thread, {
+      runId: r.id,
       start: r.created,
       end: r.closed || Date.now(),
       scope: a.scope,
@@ -254,6 +279,15 @@ export async function usage(engine, r, a) {
     ),
   }
   dsh.complete = dsh.messages === dsh.samples && !!dsh.samples && dsh.totalTokens != null
+  const archiveBytes = (dir) =>
+    fs.readdirSync(dir, { withFileTypes: true }).reduce((n, f) => {
+      const file = path.join(dir, f.name)
+      return n + (f.isDirectory() ? archiveBytes(file) : f.isFile() ? fs.statSync(file).size : 0)
+    }, 0)
+  let bytes = null
+  try {
+    bytes = archiveBytes(r.dir)
+  } catch {}
   const summary = {
     runId: r.id,
     closed: r.closed,
@@ -269,6 +303,24 @@ export async function usage(engine, r, a) {
     provisional: !r.closed || !host.complete || a.scope !== 'turn' || !host.available || !!host.invalid,
     host: host.main,
     runWindow: host.runWindow,
+    turnTotal: host.turnTotal,
+    beforeBegin: host.beforeBegin,
+    afterFinish: host.afterFinish,
+    hostEffectiveTokens: host.runWindow?.main?.effective ?? null,
+    hostVisibleCharacters: host.hostVisibleCharacters ?? null,
+    visibleToolResults: host.visibleToolResults ?? 0,
+    archiveBytes: bytes,
+    hostRetryDelayMs: null,
+    hostReviewMs: null,
+    mcpResponseBytes: Object.values(r.toolMetrics || {}).reduce(
+      (n, v) => n + (v.mcpResponseBytes || 0),
+      0,
+    ),
+    review: {
+      ...r.reviewMetrics,
+      probeCalls: phases.reduce((n, p) => n + (p.probeCalls || 0), 0),
+      repairs: phases.reduce((n, p) => n + (p.repairs || 0), 0),
+    },
     attribution:
       a.scope === 'turn'
         ? 'Whole turns may include other runs. Use the run window for per-run estimates.'

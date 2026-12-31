@@ -680,7 +680,10 @@ test('restricted snapshot cannot expose credentials or bypass manual review', as
 })
 
 test('grouped review, unbounded complete delivery, batch queries, probes and archive', async (t) => {
-  const { call, r, e, dispatch, complete, frame } = await setup(t, { notificationMode: 'completion' })
+  const { call, r, e, dispatch, complete, frame } = await setup(t, {
+    notificationMode: 'completion',
+    delivery: { mode: 'full' },
+  })
   const cfg = structuredClone(plan)
   cfg.phases[0].verification = {
     contracts: [
@@ -713,6 +716,14 @@ test('grouped review, unbounded complete delivery, batch queries, probes and arc
   ]
   const out = await call('inspect', { queries })
   assert.match(JSON.stringify(out), /function compute/)
+  const rangeId = out.results[0].value[0]
+  const rangeReplay = await call('inspect', { mode: 'proof', ids: [rangeId], full: true })
+  assert.equal(rangeReplay.data[rangeId].text, out.data[rangeId].text)
+  const proof = await call('read', { kind: 'inspect', query: { mode: 'proof', ids: u.basis } })
+  assert(proof.data[u.basis[0]].refs.length)
+  await call('inspect', { mode: 'delta', confirmedIds: u.basis })
+  assert(r.phases.A.ledger[u.basis[0]].confirmed)
+  await assert.rejects(call('inspect', { mode: 'proof', ids: ['invalid'] }))
   await assert.rejects(call('inspect', { mode: 'source', file: '../other' }))
   assert.deepEqual(JSON.parse((await call('read', { kind: 'run_diff', phaseId: undefined })).text), [
     'a.js',
@@ -742,7 +753,17 @@ test('grouped review, unbounded complete delivery, batch queries, probes and arc
   await assert.rejects(call('decide', accept), /reference/)
   accept.reviews[0].basis = [probe.id]
   await call('decide', accept)
-  await call('finish', { note: 'complete', language: 'zh' })
+  const dest = path.join(path.dirname(r.workspace), 'exported.md')
+  const done = await call('finish', {
+    note: 'complete',
+    language: 'zh',
+    issues: [{ type: 'TOOL_UNAVAILABLE', tool: 'example', detail: 'fixture' }],
+    exportPath: dest,
+    report: { include: ['summary', 'timeline', 'verification', 'issues', 'usage'] },
+  })
+  assert(done.exported.file)
+  assert.match(fs.readFileSync(dest, 'utf8'), /TOOL_UNAVAILABLE/)
+  assert.match(fs.readFileSync(dest, 'utf8'), /时间线/)
   for (const f of ['report.md', 'verification.md', 'issues.md', 'changes.json', 'usage.json'])
     assert(fs.existsSync(path.join(r.dir, f)))
   assert.equal((await call('usage')).measurementStatus, 'INCOMPLETE')
@@ -754,7 +775,7 @@ test('adaptive pytest baseline uses a fresh copy and needs acknowledgement', asy
     'def test_old():\n assert 1 == 2\n\ndef test_ok():\n assert True\n',
   )
   const cfg = structuredClone(plan)
-  cfg.checks = { test: { format: 'pytest', argv: ['python', '-m', 'pytest', '-q'] } }
+  cfg.checks = { test: { format: 'pytest', argv: ['python', '-B', '-m', 'pytest', '-q'] } }
   cfg.phases[0].checks = ['test']
   await call('plan', { action: 'submit', plan: cfg })
   await dispatch()
@@ -866,4 +887,39 @@ test('source delivery deduplicates repeated symbol requests and allows full repl
   const b = await call('inspect', arg)
   assert(Object.values(b.data)[0].alreadyDelivered)
   assert.deepEqual((await call('inspect', { ...arg, full: true })).data, a.data)
+})
+
+test('failure ID selection runs the exact pytest case in isolation', async (t) => {
+  const { call, r, dispatch, complete, store } = await setup(t)
+  fs.writeFileSync(
+    path.join(r.workspace, 'test_old.py'),
+    'def test_old():\n assert 1 == 2\n\ndef test_ok():\n assert True\n',
+  )
+  const cfg = structuredClone(plan)
+  cfg.checks = { test: { format: 'pytest', argv: ['python', '-B', '-m', 'pytest', '-q'] } }
+  cfg.phases[0].checks = ['test']
+  await call('plan', { action: 'submit', plan: cfg })
+  await dispatch()
+  await complete()
+  const evidenceId = r.phases.A.evidence
+  const failure = store.load(r.id, evidenceId).results[0].diagnosis.cases[0]
+  assert.match(failure.failureId, /^F/)
+  const result = await call('review', {
+    action: 'probe',
+    evidenceId,
+    verification: { kind: 'failed_cases', failures: [failure.failureId] },
+  })
+  assert.equal(result.ok, false)
+  assert.deepEqual(
+    result.tests.map((x) => x.id),
+    [failure.id],
+  )
+  await assert.rejects(
+    call('review', {
+      action: 'probe',
+      evidenceId,
+      verification: { kind: 'failed_cases', failures: ['Fstale'] },
+    }),
+    /current failure/,
+  )
 })

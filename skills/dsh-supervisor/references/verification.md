@@ -27,7 +27,7 @@ Use dsh_inspect with runId, phaseId, current evidenceId and a mode or queries. E
 {"queries":[
   {"mode":"review","units":["U1"],"include":["changes","callers","guards","effects","tests","uncertainties"]},
   {"mode":"symbol","symbol":"src/access.py::resolve"},
-  {"mode":"source","file":"src/dispatch.py","ranges":[[18,52],[97,109]]},
+  {"mode":"source","file":"src/dispatch.py","ranges":[{"start":18,"end":52},{"start":97,"end":109}]},
   {"mode":"search","text":"resolve("}
 ]}
 ```
@@ -44,10 +44,16 @@ When evidence cannot settle a behavior, use dsh_review with action probe, reques
 {"kind":"pytest","cases":["tests/test_access.py::test_no_cross_group_fallback"],"regression":true}
 ```
 
-A probe copies available hashed files into a disposable directory. It runs local code with host privileges. It is not a security sandbox. Probe-based findings require fresh verification after a repair. Keep probes hermetic and stub external effects. Installed dependencies, links, secrets or missing source can make reconstruction impossible. With regression true, verify the assertion fails on original source and passes on the delivery. Selected pytest files come from the current revision for both executions. Check the actual cause of failure. A failed probe blocks acceptance for that revision. Resolve the cause and repeat the verification.
+A probe copies available hashed files into a disposable directory. It runs local code with host privileges. It is not a security sandbox. Passing reproducible probes cited in reviews rerun on a new delivery. Inspect replayedProbes and cite the fresh P ID. Use reuse false on a one-off probe or verification.reuseVerifiedProbes false at begin to disable this. Never submit a probe with external effects or credentials. Keep probes hermetic and stub external effects. Installed dependencies, links, secrets or missing source can make reconstruction impossible. With regression true, verify the assertion fails on original source and passes on the delivery. Selected pytest files come from the current revision for both executions. Check the actual cause of failure. A failed probe blocks acceptance for that revision. Resolve the cause and repeat the verification.
 
 ## Baseline failures
 
 Use format pytest and trusted argv. Adaptive comparison attempts to rerun failed cases with unchanged test files in a reconstruction of the original workspace. A focused or always baseline runs the specified check before work. Select the relevant cases in its argv. Use verification.baseline.mode on begin or baselineMode on the check. Other modes are on_failure and off. To request a baseline retry use dsh_review action baseline with current evidenceId. Do not create temporary pytest directories in the workspace.
 
 A reproduced unchanged failure still needs explicit acknowledgement. Supply acknowledgedBaselineFailures with the exact current BF IDs and manualEvidence explaining scope, reproduction and remaining risk. Disclose it in the final answer. Never use this exception for a user requirement to pass all tests. Set verification.requireAllPassed true in that case. New or changed failures, missing cases, inconclusive replay and runner problems require resolution.
+
+## Failure selectors
+
+Use dsh_review action probe with the current evidenceId and verification {"kind":"failed_cases","failures":["F..."]} from one pytest check. Use changed_tests for changed Python test files. Explicit pytest cases may use regression true for a before/after check. A probe expecting a green result will block acceptance if the selected case fails. For a pre-existing red case, use action baseline and inspect the BF record instead. Never suppress a failure by changing selection. Recheck after fixing the cause.
+
+Inspect failure for assertion, operator, actual, expected, location and raw diagnostics. A value inferred from operands can be ambiguous. Verify orientation and error identity before classifying a regression. Unknown, changed, missing or newly failing tests require investigation.

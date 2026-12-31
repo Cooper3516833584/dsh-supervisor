@@ -1,4 +1,4 @@
-# DSH Supervisor 2.5
+# DSH Supervisor 2.6
 
 A local stdio MCP server and English agent skill. Delegate discovery and implementation to DeepSeek Harness (DSH), supervise public milestones, then independently review each completed phase. The default route is official deepseek-flash. Use a current Node 24 installation (minimum 22.13) and an installed DSH with its SDK profile.
 
@@ -74,9 +74,15 @@ Define behavioral contracts once under Acceptance or pass structured contracts. 
 - Inspect open units with dsh_inspect. Batch paths, symbols, effects, control flow, tests and source ranges. Request full true to repeat previously delivered evidence. dsh_read still exposes public artifacts, raw diagnostics and phase, attempt or run diffs. Specify workspace for a multi-workspace run_diff.
 - Use dsh_review for focused verification or failure replay. Probes and adaptive pytest baselines use disposable copies with verified inputs. They execute trusted local code and do not isolate network or external effects. Reconstruction errors keep failures unresolved.
 - Use grouped reviews in dsh_decide and include verified units even when rejecting another unit. Supply structured defects for repairs. Changes in dependencies, test evidence, contracts and ambiguity can invalidate prior findings. Explicitly acknowledge verified historical failures or require a fully passing suite.
-- Delivery has no fixed token or character ceiling. The default includes complete public progress and report text. Set delivery.progress or delivery.report to summary or reference for narrower views. Compact progress keeps milestones and warning signals. Read the original using dsh_read kind artifact with the deliveryId as artifactId. Host transport limits are independent. Resource limits on scans and analysis are surfaced as errors or evidence gaps.
-- dsh_finish archives report.md, verification.md, issues.md, changes.json, metrics.json, usage.json and manifest.json. Set language to zh for Chinese headings. To export afterwards, call finish again with a new requestId, note and absolute exportPath for a new Markdown file outside the workspaces and history.
+- Delivery has no fixed token or character ceiling. Semantic delivery keeps milestones, warnings, open units, selected source and evidence links. Set delivery.mode to full for expanded evidence and complete public updates. Set delivery.progress or delivery.report to summary or reference for narrower views. Compact progress keeps milestones and warning signals. Read the original using dsh_read kind artifact with the deliveryId as artifactId. Host transport limits are independent. Resource limits on scans and analysis are surfaced as errors or evidence gaps.
+- dsh_finish archives report.md, verification.md, issues.md, changes.json, change-history.json, metrics.json, usage.json and manifest.json. Set language to zh for Chinese headings. Use exportPath on the first finish call. To export afterwards, call finish again with a new requestId, note and absolute exportPath for a new Markdown file outside the workspaces and history.
 - dsh_usage distinguishes RUNNING, PROVISIONAL, FINAL and INCOMPLETE. Refresh after the host turn ends. Turn totals may span several runs. Use runWindow for per-run estimates and avoid summing overlapping turns. No resident scheduler is required.
+
+See [targeted inspection](skills/dsh-supervisor/references/inspection.md) for object ranges, evidence expansion and the dsh_read fallback. See [reporting](skills/dsh-supervisor/references/reporting.md) for issue records and measurement scope. Reproducible probes cited in a review rerun on a new delivery unless disabled. Use only trusted, isolated checks. Set verification.reuseVerifiedProbes to false at begin to opt out.
+
+## Host regression
+
+After building, run pnpm test, pnpm test:sdk and pnpm test:host. The last command requires Python and an installed Codex CLI. It starts an isolated Codex home with a loopback Responses fixture. The real client must list and execute all 16 tools including nested dsh_inspect queries, a compatibility read, a probe and a grouped decision. It uses an offline DSH fixture and does not query a hosted model. Set DSH_TEST_SERVER to verify an installed dist/server.js. The optional live SDK test makes paid model calls.
 
 ## Local operation and measurements
 

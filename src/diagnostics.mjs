@@ -1,3 +1,4 @@
+import { failureDetail } from './verification/diagnose.mjs'
 import { createHash } from 'node:crypto'
 import { scrub } from './cache.mjs'
 export function caseInfo(id, status, raw = '') {
@@ -5,7 +6,6 @@ export function caseInfo(id, status, raw = '') {
     .replace(/0x[\da-f]{6,}/gi, '<address>')
     .replace(/(pytest-of-[^\\/\s]+[\\/]pytest-)\d+/g, '$1#')
     .trim()
-  const assertion = value.match(/(?:assert|AssertionError[: ]+)\s*([^\n=]+)\s*==\s*([^\n]+)/)
   const short = value
     .split(/\r?\n/)
     .filter((v) => v.trim())
@@ -16,10 +16,7 @@ export function caseInfo(id, status, raw = '') {
     status,
     ...(value && {
       fingerprint: createHash('sha256').update(value).digest('hex'),
-      exception: value.match(/\b\w*(?:Exception|Error)\b/)?.[0],
-      location: value.match(/[\w./\\-]+\.(?:py|[jt]sx?|go):\d+/)?.[0],
-      expected: value.match(/expected[: ]+([^\n]+)/i)?.[1] ?? assertion?.[2],
-      actual: value.match(/(?:received|actual)[: ]+([^\n]+)/i)?.[1] ?? assertion?.[1],
+      ...failureDetail(value),
       detail: short,
     }),
   }

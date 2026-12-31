@@ -1,3 +1,10 @@
+# 2.6.0
+
+- Use host-compatible range objects, legacy normalization, structured errors, an inspection fallback and a real Codex CLI regression.
+- Deliver behavior summaries with expandable evidence. Separate uncertain call targets, preserve complete source ranges and explain invalidated findings.
+- Support Python launcher switches, focused failure replay, marked assertions and automatic reruns of cited probes.
+- Store compressed review objects with shared graph references. Separate net changes from execution history and record issues, review metrics and turn windows.
+
 # 2.5.0
 
 - Define acceptance contracts once. Group evidence by behavior, inspect snapshots in batches and retain verified units across eligible repairs and transfers.

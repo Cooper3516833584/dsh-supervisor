@@ -1,3 +1,5 @@
+import { dependencyIndex } from './fingerprints.mjs'
+import { packet } from './packet.mjs'
 import { definition } from '../analysis.mjs'
 import { fingerprint } from '../checks.mjs'
 import { scrub } from '../cache.mjs'
@@ -6,8 +8,7 @@ const unique = (xs) => [...new Set(xs)]
 const fn = (file, scope) => file + '::' + (scope || '<module>')
 const last = (n) => n.split('.').at(-1)
 const isTest = (f) => /(?:^|[./_])(?:tests?|spec|__tests__)(?:[./_]|$)/i.test(f)
-const effect =
-  /send|publish|enqueue|submit|commit|rollback|write|execute|delete|kick|ban|approve|create_task|schedule|invalidate|insert|update|save|notify|persist/i
+import { resolver, effectType } from '../analysis/resolver.mjs'
 export function graph(entries, config = {}) {
   const definitions = new Map(),
     byName = new Map(),
@@ -31,47 +32,38 @@ export function graph(entries, config = {}) {
       else add(nodes, fn(file, scope), { kind, name, line, end, detail })
     }
   }
+  const { classify, duplicates } = resolver(entries, definitions, byName, config)
+  const uncertain = new Map(),
+    counts = {}
   for (const [from, rows] of nodes) {
-    const file = from.split('::')[0]
     for (const n of rows) {
       if (n.kind !== 'Call') continue
-      const base = n.name.split('.')[0],
-        target = imports.get(fn(file, base)),
-        local = n.name.replace(
-          /^(self|this)\./,
-          from.split('::')[1].split('.').slice(0, -1).join('.') + '.',
-        )
-      const candidates = byName.get(last(target && n.name === base ? target : n.name)) || []
-      const exact = candidates.filter((k) => k === fn(file, local))
-      const linked = target
-        ? candidates.filter((k) => target.includes(k.split('::')[0].split('/').at(-1).split('.')[0]))
-        : []
-      const choices = exact.length ? exact : linked.length ? linked : candidates
-      if (
-        choices.length !== 1 ||
-        (!exact.length && !linked.length && n.name.includes('.')) ||
-        n.name === '?'
-      )
-        add(unknown, from, n.name)
-      for (const to of choices) {
-        const edge = {
-          from,
-          to,
-          line: n.line,
-          confidence:
-            choices.length > 1
-              ? 'ambiguous'
-              : exact.length
-                ? 'local'
-                : linked.length
-                  ? 'import candidate'
-                  : 'name candidate',
-        }
-        edges.push(edge)
+      const { kind, to, candidates } = classify(from, n)
+      counts[kind] = (counts[kind] || 0) + 1
+      n.confidence = kind
+      n.effectType = effectType(n.name, config.sideEffects)
+      if (n.effectType) n.effect = true
+      if (to) {
+        edges.push({ from, to, line: n.line, confidence: kind })
         add(forward, from, to)
         add(back, to, from)
+        const ctor = [to + '.__init__', to + '.constructor'].find((id) => definitions.has(id))
+        if (ctor) {
+          edges.push({ from: to, to: ctor, line: n.line, confidence: 'EXACT' })
+          add(forward, to, ctor)
+          add(back, ctor, to)
+        }
+      } else if (kind !== 'EXTERNAL') {
+        add(unknown, from, n.name)
+        add(uncertain, from, {
+          from,
+          call: n.name,
+          line: n.line,
+          kind,
+          candidates: candidates || [],
+          effect: n.effectType,
+        })
       }
-      if (effect.test(n.name) || config.sideEffects?.includes(n.name)) n.effect = true
     }
   }
   function resolve(target) {
@@ -92,31 +84,67 @@ export function graph(entries, config = {}) {
     }
     return [...set]
   }
-  return { definitions, resolve, reach, edges, nodes, unknown, imports, forward, back }
+  return {
+    definitions,
+    resolve,
+    reach,
+    edges,
+    nodes,
+    unknown,
+    uncertain,
+    counts,
+    duplicates,
+    imports,
+    forward,
+    back,
+  }
 }
 export function inventory(report, entries) {
-  const facts = []
-  const g = graph(entries)
-  for (const m of report.matchAll(
-    /(?:^|[\s\x60([])((?:[a-zA-Z0-9_.-]+\/)*[\w.-]+\.(?:py|[cm]?[jt]sx?|json|ya?ml|md))(?:::(\w+(?:\.\w+)*))?(?::(\d+))?/gm,
-  )) {
+  const facts = [],
+    seen = new Set(),
+    files = Object.keys(entries)
+  for (const m of report
+    .replaceAll('\\', '/')
+    .matchAll(
+      /(?:^|[\s\x60(\[])(?:\.\/)?((?:[a-zA-Z0-9_.-]+\/)*[\w.-]+\.(?:json|pyi?|[cm]?[jt]sx?|ya?ml|mdx?)(?:\.example)?)(?![\w.-])(?:::(\w+(?:\.\w+)*))?(?::(\d+))?/gim,
+    )) {
     const [, file, name, line] = m
-    const symbols = name ? g.resolve(name).filter((k) => k.startsWith(file + '::')) : []
-    const status = !Object.hasOwn(entries, file)
-      ? 'unresolved'
-      : name && symbols.length !== 1
-        ? 'ambiguous'
-        : line &&
-            name &&
-            !symbols.some((k) => g.definitions.get(k).line <= +line && g.definitions.get(k).end >= +line)
-          ? 'location mismatch'
-          : 'matched'
-    facts.push({ file, name, line, status })
+    const key = [file, name, line].join('|')
+    if (seen.has(key)) continue
+    seen.add(key)
+    const exact = Object.hasOwn(entries, file)
+    const paths = exact ? [file] : files.filter((f) => f.endsWith('/' + file))
+    const resolved = paths.length === 1 ? paths[0] : undefined
+    const symbols =
+      resolved && name
+        ? entries[resolved].filter(
+            ([kind, s]) => (definition(kind) || kind === 'Binding' || kind === 'Import') && s === name,
+          )
+        : []
+    const status =
+      paths.length > 1
+        ? 'AMBIGUOUS'
+        : !resolved
+          ? /(^|\/)(?:runtime|storage|private|logs|cache|tmp)\//.test(file)
+            ? 'RUNTIME_PATH'
+            : 'MISSING'
+          : name && symbols.length !== 1
+            ? symbols.length
+              ? 'AMBIGUOUS'
+              : 'UNSUPPORTED'
+            : line && name && !symbols.some((x) => x[2] <= +line && x[3] >= +line)
+              ? 'LOCATION_MISMATCH'
+              : exact
+                ? 'MATCHED'
+                : 'UNIQUE_SHORT_PATH'
+    facts.push({ file, name, line, resolved, status })
   }
+  const unresolved = facts.filter((x) => !['MATCHED', 'UNIQUE_SHORT_PATH'].includes(x.status))
   return {
     references: facts.length,
-    matched: facts.filter((x) => x.status === 'matched').length,
-    unresolved: facts.filter((x) => x.status !== 'matched'),
+    matched: facts.length - unresolved.length,
+    unresolved,
+    aliases: facts.filter((x) => x.status === 'UNIQUE_SHORT_PATH'),
     scope: 'Paths and definitions only. Check behavior independently.',
   }
 }
@@ -227,21 +255,12 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
   const previous = p.unitReviews || {}
   const units = [],
     evidence = {},
-    catalog = {}
+    evaluate = dependencyIndex(g, index, after)
   const add = (type, value) => {
     const key = type + fingerprint(value).slice(0, 14)
     evidence[key] = value
     return key
   }
-  const executable = Object.keys(after).filter((f) => !/[.]mdx?$/i.test(f))
-  const global = fingerprint(executable.map((f) => [f, after[f]]))
-  const configInputs = executable
-    .filter((f) =>
-      /(?:config|conftest|settings|fixtures?|\.lock|\.ya?ml$|\.json$|\.ini$|\.toml$|requirements)/i.test(
-        f,
-      ),
-    )
-    .map((f) => [f, after[f]])
   const commands = spec.checks.map((key) => r.plan.checks[key])
   function lines(file) {
     if (!sources.has(file)) {
@@ -257,41 +276,48 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
     return sources.get(file)
   }
   for (const item of groups.values()) {
-    const roots = [...item.roots],
-      up = g.reach(roots, 'up', r.analysis?.callerDepth ?? 2),
-      down = g.reach(roots, 'down', r.analysis?.calleeDepth ?? 3)
-    const linked = unique([...up, ...down])
+    const roots = [...item.roots].sort()
+    const linked = unique([...g.reach(roots, 'up', Infinity), ...g.reach(roots, 'down', Infinity)])
     const related = new Set(linked)
-    const deps = g.reach(g.reach(roots, 'up', Infinity), 'down', Infinity)
-    const unresolved = unique(deps.flatMap((k) => g.unknown.get(k) || []))
+    const unresolved = unique(roots.flatMap((k) => g.unknown.get(k) || []))
     const testIds = linked.filter((k) => isTest(k.split('::')[0]))
     const cases = [
-      ...new Map(testIds.flatMap((k) => testCase(k, tests)).map((t) => [t.key + t.id, t])).values(),
+      ...new Map(
+        testIds.flatMap((k) => testCase(k, tests)).map((t) => [JSON.stringify([t.key, t.id]), t]),
+      ).values(),
     ]
-    const inputs = deps.sort().map((k) => {
-      const file = k.split('::')[0],
-        d = g.definitions.get(k)
-      const mod = g.nodes.get(fn(file, ''))?.find((x) => x.kind === 'Module')
-      const exact =
-        d?.hash &&
-        mod &&
-        index.entries[file].filter((row) => definition(row[0]) && row[1] === d.name).length === 1
-      return exact ? [k, d.hash, mod.detail] : [k, after[file]]
-    })
     const guards = [],
       effects = [],
       writes = [],
       assertions = [],
-      refs = new Set(),
-      sampled = new Set()
-    const excerpt = (file, line, side = 'after') => {
+      refs = new Set()
+    const excerpt = (file, line, side = 'after', end = line) => {
       const source = side === 'before' ? raw.get(file)?.a?.split(/\r?\n/) : lines(file)
       if (!source?.[line - 1]?.trim()) return
-      const key = add('E', { file, line, side, text: scrub(source[line - 1]) })
+      const key = add('E', {
+        file,
+        line,
+        end,
+        side,
+        text: scrub(source.slice(line - 1, end).join('\n')),
+      })
       refs.add(key)
       return key
     }
-    for (const risk of item.risks) excerpt(risk.file, risk.line, risk.side)
+    for (const risk of item.risks) {
+      const rows = index.entries[risk.file] || []
+      const ends =
+        risk.side === 'before'
+          ? []
+          : rows
+              .filter(
+                (x) =>
+                  x[2] === risk.line &&
+                  ['Guard', 'Call', 'Write', 'Exit', 'Assert', 'Await'].includes(x[0]),
+              )
+              .map((x) => x[3])
+      excerpt(risk.file, risk.line, risk.side, Math.max(risk.line, ...ends))
+    }
     const flow = []
     for (const id of linked) {
       const file = id.split('::')[0]
@@ -302,10 +328,10 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
         if (item.contract && d && !isTest(file)) excerpt(file, d.line)
       }
       for (const x of arr) {
-        if (x.kind === 'Guard') guards.push([id, x.line, x.name])
-        if (x.effect) effects.push([id, x.line, x.name])
-        if (x.kind === 'Write') writes.push([id, x.line, x.name, x.detail])
-        if (x.kind === 'Assert') assertions.push([id, x.line, x.name])
+        if (x.kind === 'Guard') guards.push([id, x.line, scrub(x.name), x.end])
+        if (x.effect) effects.push([id, x.line, x.name, x.effectType, x.end])
+        if (x.kind === 'Write') writes.push([id, x.line, x.name, x.detail, x.end])
+        if (x.kind === 'Assert') assertions.push([id, x.line, x.name, x.end])
         if (
           roots.includes(id) &&
           (x.effect ||
@@ -316,17 +342,15 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
               ))) &&
           changed.has(file)
         )
-          excerpt(file, x.line)
+          excerpt(file, x.line, 'after', x.end)
       }
     }
     const examples = assertions.filter((x) =>
       cases.some((c) => c.id.includes(last(x[0].split('::')[1]))),
     )
-    for (const [k, line] of examples)
-      if (!sampled.has(k)) {
-        sampled.add(k)
-        excerpt(k.split('::')[0], line)
-      }
+    for (const [k, line, , end] of examples) {
+      excerpt(k.split('::')[0], line, 'after', end)
+    }
     const relations = g.edges.filter((x) => related.has(x.from) && related.has(x.to))
     const hints = explain(flow)
     const warnings = unique([...item.gaps, ...hints.map((h) => h.join(' '))])
@@ -335,38 +359,9 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
     if (unresolved.length) warnings.push('Unresolved calls require checking')
     if (index.unavailable.some((f) => roots.some((k) => k.startsWith(f + '::'))))
       warnings.push('Incomplete static analysis')
-    const semanticFingerprint = fingerprint([
-      item.contract,
-      roots,
-      inputs,
-      configInputs,
-      unresolved.length || index.unavailable.length ? global : null,
-      item.risks.map((x) => [x.file, x.reason, x.scope, x.side]),
-      relations.map((x) => [x.from, x.to]),
-    ])
-    const evidenceFingerprint = fingerprint([
-      cases,
-      commands,
-      assertions.map(([id, line, name]) => [id, name]),
-      e.coverage.uncovered.filter((f) => roots.some((k) => k.startsWith(f + '::'))),
-      warnings,
-    ])
-    const hash = fingerprint([semanticFingerprint, evidenceFingerprint])
-    const inherited =
-      !!roots.length &&
-      !index.error &&
-      !index.unavailable.length &&
-      !!previous[item.id] &&
-      previous[item.id].hash === hash &&
-      !item.gaps.length &&
-      !cases.some((x) => x.status !== 'passed') &&
-      !e.outside.length &&
-      e.results.every((x) => !x.expired && !x.checkError) &&
-      !previous[item.id].basis?.some((id) => id.startsWith('P')) &&
-      !e.coverage.uncovered.length &&
-      !item.risks.some((x) => /unavailable|excluded|missing/i.test(x.reason))
-    if (item.gaps.length || index.unavailable.some((f) => roots.some((k) => k.startsWith(f + '::'))))
-      e.manual = true
+    const verdict = evaluate(roots, item, commands, cases, warnings, previous[item.id], e, r.review)
+    const { hash, inherited } = verdict
+    if (verdict.reasons.includes('ANALYSIS_GAP')) e.manual = true
     const status = item.gaps.length
       ? 'AMBIGUOUS'
       : cases.some((c) => ['failed', 'error'].includes(c.status))
@@ -404,10 +399,7 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
       signals: unique(item.risks.map((x) => x.reason)),
       status,
       assertionsFound: !!assertions.length,
-      inherited,
-      semanticFingerprint,
-      evidenceFingerprint,
-      hash,
+      ...verdict,
       refs: [...refs],
       warnings,
       unresolved,
@@ -430,41 +422,12 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
   review.evidence = evidence
   review.contracts = contracts
   review.relations = g.edges
+  review.unknowns = Object.fromEntries(g.uncertain)
+  review.resolution = g.counts
   review.unavailable = index.unavailable
   review.requirements = review.requirements.map((q) => ({
     ...q,
     contracts: contracts.filter((c) => !c.requirement || c.requirement === q.id).map((c) => c.id),
   }))
-  const packet = units
-    .filter((u) => !u.inherited)
-    .map((u) => {
-      const basis = u.refs.filter((id) => !id.startsWith('T'))
-      for (const id of basis) catalog[id] = evidence[id]
-      const paths = unique(
-        u.relations
-          .filter((x) => u.roots.includes(x.from) || u.roots.includes(x.to))
-          .filter((x) => !isTest(x.from.split('::')[0]))
-          .map((x) => x.from + ' → ' + x.to),
-      )
-      return {
-        id: u.id,
-        title: u.title,
-        contract: u.contract,
-        level: u.level,
-        signals: u.signals,
-        status: u.status,
-        basis,
-        tests: u.cases.length,
-        testEvidence: u.refs.find((x) => x.startsWith('T')),
-        paths: paths.length ? paths : undefined,
-        warnings: u.warnings,
-      }
-    })
-  return {
-    units: packet,
-    proof: catalog,
-    inheritedUnits: units.filter((u) => u.inherited).map((u) => u.id),
-    analysisGaps: index.unavailable,
-    analysisError: index.error,
-  }
+  return packet(review, index, r)
 }

@@ -1,3 +1,4 @@
+import { publicView } from './review/packet.mjs'
 import { measurement } from './review/report.mjs'
 import { Pool } from './dsh/pool.mjs'
 import { observe, isShell } from './dsh/tools.mjs'
@@ -64,26 +65,16 @@ export class Events {
       data.deliveryId = this.store.put(r, p, 'deliveries', bundle)
       if (opts.report !== 'reference') {
         data.report = bundle.report
-        if (opts.report === 'summary' && typeof bundle.report === 'string') {
-          // Omit only explicitly redundant sections, keeping free text and warnings intact.
-          const sections = bundle.report.split(/(?=^#{1,6} )/m)
-          const remaining = sections.filter(
-            (section) =>
-              !/^#{1,6} (?:Routine progress|Completed milestones|Task recap|Original brief)\s*$/im.test(
-                section,
-              ) ||
-              /warn|fail|unresolved|unable|risk|block|issue|error|deviat|untested|not |skip|uncertain/i.test(
-                section,
-              ),
-          )
-          if (remaining.length && remaining.length !== sections.length) {
-            data.report = remaining.join('')
-            data.reportView = 'summary'
-          }
+        if (opts.report === 'summary' || (opts.mode === 'semantic' && !opts.report)) {
+          data.report = publicView(bundle.report, p.id === 'DISCOVERY')
+          if (data.report !== bundle.report) data.reportView = 'semantic'
         }
       }
       if (opts.progress !== 'reference') {
-        if (opts.progress === 'summary' || (opts.mode === 'compact' && opts.progress !== 'complete')) {
+        if (
+          opts.progress === 'summary' ||
+          (['compact', 'semantic'].includes(opts.mode) && opts.progress !== 'complete')
+        ) {
           data.progress = bundle.progress.filter(
             (x: Obj) =>
               x.issue ||

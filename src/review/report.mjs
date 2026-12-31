@@ -1,3 +1,4 @@
+import { netChanges } from '../persistence/changes.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { usage } from '../usage.mjs'
@@ -19,7 +20,7 @@ export async function measurement(engine, r, args = {}) {
   const { tools, storage, models, phases, hostRecord, quota, ...summary } = result
   return summary
 }
-export function report(engine, r, lang = 'en') {
+export function report(engine, r, lang = 'en', include) {
   const zh = lang === 'zh'
   const tx = (a, b) => (zh ? b : a)
   const events = engine.store.getEvents(r.id, false, 0, '', '', -1)
@@ -32,18 +33,49 @@ export function report(engine, r, lang = 'en') {
   ]
   const checks = ['# ' + tx('Verification', '验收记录')],
     issues = ['# ' + tx('Issues and repairs', '问题与返修')]
-  const combined = new Map()
+
+  const timeline = ['# ' + tx('Timeline', '时间线')],
+    repairs = ['# ' + tx('Repairs', '返修')],
+    limits = ['# ' + tx('Limitations', '已知限制')]
   for (const event of events) {
     const { phase, kind } = event
     const label = '- ' + new Date(event.time).toISOString() + ' ' + phase + ' ' + kind + ' '
+    if (
+      [
+        'starting',
+        'review_ready',
+        'decision',
+        'superseded',
+        'probe',
+        'interrupted',
+        'finished',
+      ].includes(kind)
+    )
+      timeline.push(label + (event.decision || event.action || event.state || ''))
+    if (kind === 'superseded' || event.decision === 'reject')
+      repairs.push(label + scrub(event.reason || event.note || ''))
     if (kind === 'review_ready') {
       const body = event.artifactId ? engine.store.load(r.id, event.artifactId) : event
       if (!body.evidenceId) continue
       const e = engine.store.load(r.id, body.evidenceId)
-      const view = e.reviewId && engine.store.load(r.id, e.reviewId)
+
       checks.push(label + body.evidenceId)
+      if (body.analysisGaps?.length || body.analysisError)
+        limits.push(
+          label +
+            'ANALYSIS_UNAVAILABLE ' +
+            scrub([body.analysisError, ...(body.analysisGaps || [])].filter(Boolean).join(' ')),
+        )
+      if (body.manual) limits.push(label + tx('Manual verification required', '需要人工核实'))
+      if (body.inventory?.unresolved?.length)
+        issues.push(label + 'INVENTORY_MISMATCH ' + body.inventory.unresolved.length)
+      for (const row of body.replayedProbes || [])
+        if (!row.ok) issues.push(label + 'PROBE_FAILED ' + row.prior + ' ' + (row.error || ''))
+      if (body.inheritedUnits?.length)
+        checks.push('  - ' + tx('Inherited', '继承') + ' ' + body.inheritedUnits.join(', '))
       for (const v of e.results) {
         const t = v.tests
+        if (v.diagnosis?.baseline) issues.push(label + v.diagnosis.baseline)
         checks.push(
           '  - ' +
             v.key +
@@ -69,21 +101,6 @@ export function report(engine, r, lang = 'en') {
         if (!v.ok) issues.push(label + v.key + ' ' + (v.issue || 'failure'))
       }
       if (e.outside.length) issues.push(label + 'scope ' + e.outside.join(', '))
-      if (view?.refs) {
-        const cwd = engine.spec(
-          r,
-          engine.phases(r).find((v) => v.id === phase),
-        ).cwd
-        for (const x of view.refs) {
-          const key = cwd + '|' + x.file
-          combined.set(key, {
-            workspace: cwd,
-            file: x.file,
-            before: combined.has(key) ? combined.get(key).before : x.before,
-            after: x.after,
-          })
-        }
-      }
     } else if (kind === 'decision') {
       checks.push(label + event.decision + ' ' + scrub(event.note))
       for (const group of event.reviews || [])
@@ -107,9 +124,11 @@ export function report(engine, r, lang = 'en') {
             ),
         )
       if (event.baseline?.length) checks.push('  - Acknowledged ' + event.baseline.join(', '))
-      if (event.decision === 'reject') issues.push(label + scrub(event.note))
-    } else if (kind === 'probe') checks.push(label + event.id + ' ' + (event.ok ? 'PASS' : 'FAIL'))
-    else if (
+      if (event.decision === 'reject') issues.push(label + 'REPAIR_REQUIRED ' + scrub(event.note))
+    } else if (kind === 'probe') {
+      checks.push(label + event.id + ' ' + (event.ok ? 'PASS' : 'FAIL'))
+      if (!event.ok) issues.push(label + 'PROBE_FAILED ' + event.id)
+    } else if (
       [
         'check_error',
         'retry',
@@ -148,22 +167,59 @@ export function report(engine, r, lang = 'en') {
         (p.stats.tokens?.totalTokens ?? '?') +
         ' DSH tokens',
     )
-  const changes = [...combined.values()].filter((x) => x.before !== x.after || x.after === 'missing')
-  lines.push(
-    '',
-    '## ' + tx('Changed files', '文件变化'),
-    ...changes.map((x) => '- ' + x.file),
-    '',
-    tx(
-      'Local counters are in usage.json. Refresh after the turn completes.',
-      '本地用量见 usage.json，会话回合结束后可刷新。',
-    ),
+  const { changes, ...history } = netChanges(engine, r, events)
+  save(path.join(r.dir, 'change-history.json'), history)
+  for (const issue of r.hostIssues || [])
+    issues.push('- ' + scrub([issue.type, issue.tool, issue.detail].filter(Boolean).join(' · ')))
+  if (history.outsideScopeEvents.length)
+    issues.push(
+      '- ' +
+        tx('Outside scope during execution', '执行中曾超出范围的文件') +
+        ' ' +
+        history.outsideScopeEvents.length,
+    )
+  issues.push(
+    '- ' +
+      tx('Restored files', '已恢复文件') +
+      ' ' +
+      history.restored.length +
+      ' · ' +
+      tx('Temporary files', '临时文件') +
+      ' ' +
+      history.temporary.length,
   )
+
+  issues.push(...limits)
+  const sectionsByName = {
+    summary: lines,
+    timeline,
+    issues,
+    repairs,
+    limitations: limits,
+    verification: checks,
+    changes: [
+      '# ' + tx('Changed files', '文件变化'),
+      ...changes.map((x) => '- ' + x.action + ' ' + x.file),
+    ],
+    usage: [
+      '# ' + tx('Usage at finish', '结束时用量'),
+      tx('DSH tokens reported', 'DSH 已上报 Token') +
+        ' ' +
+        engine.phases(r).reduce((n, p) => n + (p.stats.tokens?.totalTokens || 0), 0),
+      tx(
+        'Provisional host counters are in usage.json. Refresh after the turn completes.',
+        '宿主用量暂存于 usage.json，回合结束后可刷新。',
+      ),
+    ],
+  }
+  const sections = (
+    include || ['summary', 'timeline', 'changes', 'verification', 'issues', 'usage']
+  ).flatMap((k) => [...sectionsByName[k], ''])
   save(path.join(r.dir, 'changes.json'), changes)
   for (const [name, arr] of [
     ['verification', checks],
     ['issues', issues],
-    ['report', [...lines, '', ...checks, '', ...issues]],
+    ['report', sections],
   ])
     fs.writeFileSync(path.join(r.dir, name + '.md'), arr.join('\n') + '\n', { mode: 0o600, flag: 'wx' })
   return changes.length

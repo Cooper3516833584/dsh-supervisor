@@ -56,3 +56,11 @@ Use trusted argv checks only. Prefer python -m pytest with format pytest. The ru
 Use [verification](verification.md) to define critical invariants in Acceptance, include failure scenarios and choose the baseline policy. Declare additional phase risks such as [{"file":"src/keys.py","line":42,"level":3,"reason":"Group fallback must never cross tenants"}]. Use level 2 for important logic and 3 for critical invariants. Keep all user-required tests intact. Prefer adaptive replay unless a preflight baseline is warranted.
 
 For unstarted phases change only the necessary fields with dsh_plan patch_phase and phaseId, patch_check and checkId, or append_phase. Include expectedRevision and the phase or check object. Patches merge top-level fields. Preserve dispatched work and checks.
+
+## Plan by behavior
+
+Ask discovery for entry points, permissions, isolation keys, configuration precedence, side effects, tests, modification targets, known risks and unknowns. Prefer repository-relative paths with exact symbols. Mark guesses explicitly. Avoid source dumps. Verify unresolved references material to the plan.
+
+Separate changes that have independent acceptance criteria. Keep one invariant and all of its callers together when a partial change would break behavior. Specify files, symbols, signatures, data flow, error paths, negative examples and expected assertions. Carry explicit dependencies across phases. Run the affected tests per phase and the necessary integration checks at the end. Do not repeat the entire suite when the evidence already establishes the same result on the same snapshot.
+
+For a plain command use argv and omit format or use exit_code. For pytest use a conventional invocation such as ["python","-B","-m","pytest","-q","tests"]. Check preflight warnings. For custom selection choose an explicit baseline before dispatch. Preserve the original command through repairs.

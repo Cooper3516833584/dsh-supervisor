@@ -1,3 +1,4 @@
+import { compressed, storeObject, loadObject } from './persistence/objects.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { initCache } from './cache.mjs'
 import fs from 'node:fs'
@@ -121,9 +122,13 @@ export class Store {
       dir = path.join(this.root, r.id, kind)
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     const plain = typeof value === 'string'
-    const file = path.join(dir, id + (plain ? '.md' : '.json'))
-    if (plain) fs.writeFileSync(file, value, { flag: 'wx', mode: 0o600 })
-    else save(file, value)
+    const file = compressed.has(kind)
+      ? storeObject(dir, kind, value)
+      : path.join(dir, id + (plain ? '.md' : '.json'))
+    if (!compressed.has(kind)) {
+      if (plain) fs.writeFileSync(file, value, { flag: 'wx', mode: 0o600 })
+      else save(file, value)
+    }
     this.db
       .prepare('INSERT INTO artifacts VALUES(?,?,?,?,?,?)')
       .run(id, r.id, p?.id ?? '', kind, file, Date.now())
@@ -145,6 +150,7 @@ export class Store {
   }
   load(id: string, artifact: string) {
     const file = this.file(id, artifact)
+    if (file.endsWith('.json.gz')) return loadObject(file)
     return file.endsWith('.json') ? json(file) : fs.readFileSync(file, 'utf8')
   }
   metrics(id: string) {

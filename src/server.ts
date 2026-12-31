@@ -8,6 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { normalize, errorResponse } from './mcp/compatibility.mjs'
 import { tools } from './tools.js'
 import { context, Store, uid, valid } from './storage.js'
 import { Engine } from './engine.js'
@@ -190,7 +191,7 @@ async function request(name: string, args: any, signal: AbortSignal) {
 }
 async function serve() {
   const server = new Server(
-    { name: 'dsh-supervisor', version: '2.5.0' },
+    { name: 'dsh-supervisor', version: '2.6.0' },
     { capabilities: { tools: {} } },
   )
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -200,7 +201,7 @@ async function serve() {
     try {
       const def = tools.find((t) => t.name === params.name)
       if (!def) throw Error('Unknown tool')
-      const args: any = def.schema.parse(params.arguments ?? {})
+      const args: any = def.schema.parse(normalize(params.name, params.arguments ?? {}))
       const thread = params._meta?.['codex/threadId'] ?? params._meta?.['codex/thread-id']
       if (typeof thread === 'string' && args.hostThreadId && thread !== args.hostThreadId)
         throw Error('Thread mismatch between host metadata and argument')
@@ -209,7 +210,7 @@ async function serve() {
       const response = await request(def.name.slice(4), args, signal)
       return { content: [{ type: 'text', text: JSON.stringify(response) }] }
     } catch (e: any) {
-      return { isError: true, content: [{ type: 'text', text: e.message }] }
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify(errorResponse(e)) }] }
     }
   })
   server.onclose = () => {

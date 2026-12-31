@@ -40,8 +40,28 @@ export function approve(store, r, p, a) {
         !selected[unit.id] && group.basis.some((id) => supports(unit, id)),
         'Include evidence for each unit exactly once',
       )
+      if (unit.level >= 3) {
+        const linked = group.basis.filter((id) => supports(unit, id))
+        const hasProbe = linked.some((id) => probes.some((x) => x.id === id))
+        const hasSource = linked.some(
+          (id) =>
+            id.startsWith('E') &&
+            p.ledger?.[id]?.version === p.reviewId &&
+            (!id.startsWith('EV') || unit.refs.some((x) => x.startsWith('E') && !x.startsWith('EV'))),
+        )
+        const tested =
+          unit.status === 'TESTED' && linked.some((id) => id.startsWith('T') || id === unit.bundle)
+        need(
+          hasProbe || (hasSource && tested) || a.manualEvidence?.trim().length >= 12,
+          'Supply linked implementation and test evidence, a passing probe or specific manualEvidence for a critical unit',
+        )
+      }
       selected[unit.id] = {
         hash: unit.hash,
+        parts: unit.parts,
+        probeArtifacts: probes
+          .filter((x) => x.reusable && group.basis.includes(x.id) && supports(unit, x.id))
+          .map((x) => x.artifact),
         basis: group.basis.filter((id) => supports(unit, id)),
         finding: group.finding,
         reviewId: p.reviewId,
@@ -50,9 +70,16 @@ export function approve(store, r, p, a) {
   }
   for (const u of v.units) {
     if (u.inherited && !selected[u.id]) selected[u.id] = p.unitReviews[u.id]
-    if (u.risks.length && u.risks.every((id) => legacy.has(id)) && !u.contract && !selected[u.id])
+    if (
+      u.risks.length &&
+      u.risks.every((id) => legacy.has(id)) &&
+      u.level < 3 &&
+      !u.contract &&
+      !selected[u.id]
+    )
       selected[u.id] = {
         hash: u.hash,
+        parts: u.parts,
         finding: u.risks.map((id) => legacy.get(id)).join('\n'),
         reviewId: p.reviewId,
       }

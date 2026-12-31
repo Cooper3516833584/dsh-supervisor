@@ -30,12 +30,13 @@ export function planFor(r: Obj, input: Obj) {
         valid(key) && !c.argv?.some((s: any) => typeof s !== 'string' || s.includes('\0')),
         'Invalid check key or arguments',
       )
+      if (['text', 'exit_code'].includes(c.format)) delete c.format
       if (table === plan.checks) normalizeBaseline(c, r.verification)
       if (c.timeoutSec != null) checkTimeout(c)
       if (c.format)
         need(
           ['pytest', 'junit', 'node', 'jest', 'vitest', 'go'].includes(c.format),
-          'Unsupported test format',
+          'Unsupported test format at checks.' + key + '.format',
         )
     }
   }

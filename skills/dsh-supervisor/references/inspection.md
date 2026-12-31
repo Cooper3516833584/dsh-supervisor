@@ -1,0 +1,25 @@
+# Inspect only missing evidence
+
+Compare scope, checks and open units with the user's requirements. An EV bundle links source and test observations. TESTED describes a mapping. It cannot establish that an assertion covers the required invariant. Never cite a reference without understanding its contents.
+
+Use dsh_inspect with runId, phaseId and the current evidenceId. Supply one mode or batch open questions. Replace all example IDs and paths.
+
+```json
+{
+  "queries": [
+    {"mode":"proof","ids":["EV..."]},
+    {"mode":"flow","from":"main.py::dispatch","to":"send"},
+    {"mode":"guards","contract":"C01"},
+    {"mode":"unknowns","symbol":"dispatch"},
+    {"mode":"source","file":"main.py","ranges":[{"start":12,"end":30}]}
+  ]
+}
+```
+
+Use symbol for a complete body, search for literal references, callers or callees for resolved edges, tests for assertion locations, contract for intent and cases, and effects for external operations. A flow is a static candidate path, including unresolved calls. Inspect dynamic dispatch and verify uncertain behavior independently. Confirm the guard dominates the effect across alternate exits and suspension points. Select specific units when a file contains unrelated changes.
+
+Use delta after repair. Inherited findings depend on prior explicit reviews. Inspect reopened units and fresh probe results. For a critical unit cite a passing related probe or actual implementation and test evidence. Document any necessary independent manual verification with a concrete finding. For a passing probe, explain the inputs and the specific behavior observed.
+
+Evidence is keyed in data. An alreadyDelivered marker means the server sent the content previously. It does not confirm review. Supply optional confirmedIds for current evidence already examined. Set full true when recovering missing context or reissue the exact source query. Request proof by ID for linked parts. No fixed delivery budget is applied. If a host clips output, request the missing records separately and report the issue. A changed workspace requires rechecking before inspection.
+
+If the host lacks dsh_inspect, use dsh_read with kind inspect, runId and phaseId plus query containing the inspection parameters, including evidenceId. Record the missing tool on the next mutation. Do not call a missing tool repeatedly.

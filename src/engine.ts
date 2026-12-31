@@ -1,3 +1,4 @@
+import { preflight } from './verification/command.mjs'
 import { legacy } from './legacy.js'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -26,6 +27,18 @@ import { inspect } from './review/inspect.mjs'
 import { storage, maintain, scrub } from './cache.mjs'
 import { usage, compareIds } from './usage.mjs'
 
+function recordIssues(r: Obj, issues?: Obj[]) {
+  if (!r || !issues?.length || r.closed) return
+  const list = (r.hostIssues ??= [])
+  for (const i of issues) {
+    const item = {
+      type: scrub(i.type),
+      tool: i.tool ? scrub(i.tool) : undefined,
+      detail: scrub(i.detail),
+    }
+    if (!list.some((x: Obj) => fingerprint(x) === fingerprint(item))) list.push(item)
+  }
+}
 const guidance: Record<string, string> = {
   PYTEST_TEMP_DENIED:
     'Isolated pytest temp access denied. Check runner access and retry dsh_review with fixtures intact.',
@@ -154,9 +167,15 @@ export class Engine extends Events {
       workspace,
       roots,
       goal: a.goal,
+      review: { ...this.ctx.config.review },
+      reporting: { ...this.ctx.config.reporting },
       analysis: { ...this.ctx.config.analysis, ...a.analysis },
       verification: { ...this.ctx.config.verification, ...a.verification },
-      delivery: { ...this.ctx.config.delivery, ...a.delivery },
+      delivery: {
+        mode: this.ctx.config.review?.delivery || 'semantic',
+        ...this.ctx.config.delivery,
+        ...a.delivery,
+      },
       complex,
       maxParallel,
       rev: 0,
@@ -195,11 +214,23 @@ export class Engine extends Events {
     this.emit(r, undefined, 'created', {}, false)
     return {
       ...this.status(r),
+      version: '2.6.0',
       fresh: true,
       collectOnDispatch: r.mode === 'completion' && Number(process.env.DSH_COLLECT_SEC) > 0,
       legacyArtifactId: r.legacyId,
       fallback: r.fallback,
       capabilities: {
+        inspect: true,
+        inspectFallback: 'dsh_read kind inspect',
+        sourceRanges: 'objects',
+        groupedReviews: true,
+        evidenceBundles: true,
+        failureSelectors: true,
+        automaticProbeReplay: r.verification?.reuseVerifiedProbes !== false,
+        probe: true,
+        baselineReplay: true,
+        incrementalReview: true,
+        reportExport: true,
         questions: true,
         steer: true,
         progress: 'public',
@@ -239,7 +270,8 @@ export class Engine extends Events {
     }
     need(draft, 'Missing plan')
     const plan = planFor(r, draft)
-    if (a.action === 'validate') return { valid: true }
+    const warnings = preflight(plan)
+    if (a.action === 'validate') return { valid: true, warnings }
     need(!this.phases(r).some(live), 'Wait for active phases before revising the plan')
     const phases = Object.fromEntries(
       plan.phases.map((spec: Obj) => [spec.id, r.phases[spec.id] ?? phaseState(spec)]),
@@ -249,8 +281,12 @@ export class Engine extends Events {
       if (!phases[spec.id].dispatch)
         phases[spec.id].briefId = this.store.put(r, spec, 'briefs', spec.markdown)
     Object.assign(r, { rev: r.rev + 1, plan, phases, planId: artifact, draft: undefined })
-    this.emit(r, undefined, 'planned', { revision: r.rev, artifact }, false)
-    return this.status(r)
+    recordIssues(
+      r,
+      warnings.map((x) => ({ type: x.code, tool: 'plan', detail: x.key + ' ' + x.message })),
+    )
+    this.emit(r, undefined, 'planned', { revision: r.rev, artifact, warnings }, false)
+    return { ...this.status(r), warnings }
   }
   async start(r: Obj, p: Obj, action: string, extra = '') {
     const spec = this.spec(r, p)
@@ -526,19 +562,61 @@ export class Engine extends Events {
       )
       if (p.state !== 'VERIFYING' || dispatch !== p.dispatch) return { state: p.state }
       if (spec.checks.length && evidence.results.some((x: Obj) => x.tests?.failed)) {
+        const t = Date.now()
         await replay(this, r, p, spec, evidence, plan, p.forceBaseline === true)
+        const elapsed = Date.now() - t
+        p.stats.baselineMs = (p.stats.baselineMs || 0) + elapsed
+        p.stats.checkMs = (p.stats.checkMs || 0) - elapsed
         delete p.forceBaseline
         need(
           evidence.fingerprint === fingerprint(await this.scan(p, spec)),
           'Workspace drift during baseline verification',
         )
       }
+      p.stats.checkMs = (p.stats.checkMs || 0) + Date.now() - checkStart
       p.stats.verificationMs = (p.stats.verificationMs || 0) + Date.now() - checkStart
       p.stats.checkRetries =
         (p.stats.checkRetries || 0) + evidence.results.filter((v: Obj) => v.attempts?.length > 1).length
       maintain(this)
+      const t = Date.now()
       const review = await enrich(this.store, r, p, spec, evidence)
+      p.stats.analysisMs = (p.stats.analysisMs || 0) + Date.now() - t
+      need(p.state === 'VERIFYING' && p.dispatch === dispatch, 'Verification interrupted')
       p.evidence = this.store.put(r, p, 'evidence', { ...evidence, dispatch })
+      const repeated: Obj[] = []
+      if (
+        r.verification?.reuseVerifiedProbes !== false &&
+        !evidence.results.some((v: Obj) => v.expired || v.checkError)
+      ) {
+        const previous = new Set<string>(
+          Object.values<Obj>(p.unitReviews || {}).flatMap((u) => u.probeArtifacts || []),
+        )
+        for (const artifact of previous) {
+          const prior = this.store.load(r.id, artifact)
+          if (!prior?.reusable || !prior.ok) continue
+          try {
+            const rec = await probe(
+              this,
+              r,
+              p,
+              spec,
+              { evidenceId: p.evidence, contract: prior.contract, verification: prior.verification },
+              true,
+            )
+            repeated.push({
+              prior: prior.id,
+              id: rec.id,
+              contract: rec.contract,
+              ok: rec.ok,
+              artifact: rec.artifact,
+            })
+          } catch (err: any) {
+            repeated.push({ prior: prior.id, ok: false, error: scrub(err.message) })
+            ;(p.probes ??= []).push({ evidenceId: p.evidence, ok: false, id: prior.id })
+          }
+          if (p.state !== 'VERIFYING' || p.dispatch !== dispatch) return { state: p.state }
+        }
+      }
       p.state = evidence.results.some((v: Obj) => v.expired)
         ? 'TIMEOUT'
         : evidence.results.some((v: Obj) => v.checkError)
@@ -548,10 +626,14 @@ export class Engine extends Events {
       p.reported = true
       const summary = {
         ...review,
+        replayedProbes: repeated.length ? repeated : undefined,
         state: p.state,
         reportId: p.report || p.pendingReport,
         evidenceId: p.evidence,
-        ok: evidence.ok && !evidence.results.some((x: Obj) => x.tests?.failed),
+        ok:
+          evidence.ok &&
+          repeated.every((v) => v.ok) &&
+          !evidence.results.some((x: Obj) => x.tests?.failed),
         baselineFailures: evidence.results.flatMap(
           (x: Obj) =>
             x.diagnosis?.cases.filter((v: Obj) => v.baselineId).map((v: Obj) => v.baselineId) || [],
@@ -675,6 +757,10 @@ export class Engine extends Events {
       )
     }
     const verified = approve(this.store, r, p, a)
+    if (a.manualEvidence) {
+      const m = (r.reviewMetrics ??= {})
+      m.manualFallbacks = (m.manualFallbacks || 0) + 1
+    }
     if (a.decision === 'accept') {
       if (e.manual)
         need(a.manualEvidence?.trim(), 'Supply independent verification for missing test coverage')
@@ -863,6 +949,8 @@ export class Engine extends Events {
   metrics(r: Obj) {
     return {
       events: this.store.metrics(r.id),
+      review: r.reviewMetrics,
+      tools: r.toolMetrics,
       waits: r.waits,
       collections: r.collections,
       durationMs: (r.closed || Date.now()) - r.created,
@@ -898,7 +986,15 @@ export class Engine extends Events {
     this.emit(r, undefined, 'finished', { note: a.note }, false)
     maintain(this)
     save(join(r.dir, 'metrics.json'), this.metrics(r))
-    const changed = generateReport(this, r, a.language)
+    const changed = generateReport(this, r, a.language || r.reporting?.language, a.report?.include)
+    let exported
+    if (a.exportPath) {
+      try {
+        exported = exportReport(r, a.exportPath)
+      } catch (err: any) {
+        exported = { error: scrub(err.message) }
+      }
+    }
     try {
       save(join(r.dir, 'usage.json'), await usage(this, r, { detail: 'full' }))
     } catch {
@@ -907,6 +1003,7 @@ export class Engine extends Events {
     save(join(r.dir, 'manifest.json'), { ...this.status(r), artifacts: this.store.list(r.id) })
     return {
       state: 'DONE',
+      exported,
       archive: r.dir,
       changed,
       reports: [
@@ -914,6 +1011,7 @@ export class Engine extends Events {
         'verification.md',
         'issues.md',
         'changes.json',
+        'change-history.json',
         'usage.json',
         'metrics.json',
         'manifest.json',
@@ -928,14 +1026,26 @@ export class Engine extends Events {
     return storage(this, { action: 'stats', runId: r.id })
   }
   async handle(name: string, a: Obj, signal?: AbortSignal) {
-    const out = await this.collectResult(name, a, signal)
+    let out
+    try {
+      out = await this.collectResult(name, a, signal)
+    } catch (err: any) {
+      const r = this.runs.get(a.runId)
+      if (r && !r.closed && !signal?.aborted && name !== 'usage') {
+        recordIssues(r, [{ type: 'TOOL_ERROR', tool: name, detail: String(err.message || err) }])
+        this.store.save(r)
+      }
+      throw err
+    }
     const run = this.runs.get(a.runId || out.runId)
     if (run && name !== 'usage') {
       const calls = (run.toolMetrics ??= {})
       const value = (calls[name] ??= { count: 0, chars: 0, inputChars: 0 })
       value.count++
       value.inputChars += JSON.stringify(a).length
-      value.chars += JSON.stringify(out).length
+      const payload = JSON.stringify(out)
+      value.chars += payload.length
+      value.mcpResponseBytes = (value.mcpResponseBytes || 0) + Buffer.byteLength(payload)
       this.store.save(run)
     }
     return out
@@ -958,7 +1068,13 @@ export class Engine extends Events {
     if (!take || this.waiting.has(r.id)) return out
     const batch = await this.wait(r, {}, signal, true)
     const errors = out.dispatched?.filter((x: Obj) => x.error)
-    return { ...batch, runId: r.id, revision: r.rev, errors: errors?.length ? errors : undefined }
+    return {
+      ...batch,
+      warnings: out.warnings,
+      runId: r.id,
+      revision: r.rev,
+      errors: errors?.length ? errors : undefined,
+    }
   }
   async call(name: string, a: Obj, signal?: AbortSignal) {
     const read = ['status', 'read', 'wait'].includes(name)
@@ -982,7 +1098,8 @@ export class Engine extends Events {
     if (name === 'usage') return measurement(this, r!, a)
     if (name === 'wait') return this.wait(r!, a, signal)
     if (name === 'status') return this.status(r!)
-    if (name === 'inspect') {
+    if (name === 'inspect' || (name === 'read' && a.kind === 'inspect')) {
+      if (name === 'read') a = { ...a.query, runId: a.runId, phaseId: a.phaseId }
       const p = this.phases(r!).find((v) => v.id === a.phaseId)
       need(
         p &&
@@ -1007,6 +1124,7 @@ export class Engine extends Events {
       hash = fingerprint([name, a])
     const prior = this.store.receipt(key, hash)
     if (prior) return prior
+    if (r) recordIssues(r, a.issues)
     if (!interrupt) this.busy = true
     try {
       const out =
@@ -1015,6 +1133,11 @@ export class Engine extends Events {
           : name === 'begin'
             ? await this.begin(a)
             : await this.mutate(r!, name, a)
+      if (name === 'begin' && a.issues) {
+        const started = this.runs.get(out.runId)!
+        recordIssues(started, a.issues)
+        this.store.save(started)
+      }
       this.store.remember(key, hash, out)
       return out
     } finally {
@@ -1122,7 +1245,11 @@ export class Engine extends Events {
       origin: old.origin || old.id,
       inheritedFrom: old.id,
       unitReviews: a.reviews
-        ? approve(this.store, r, old, { reviews: a.reviews, decision: 'reject' })
+        ? approve(this.store, r, old, {
+            reviews: a.reviews,
+            manualEvidence: a.manualEvidence,
+            decision: 'reject',
+          })
         : old.unitReviews,
       transferPending: true,
       repairs: old.repairs,
@@ -1158,7 +1285,7 @@ export class Engine extends Events {
         )
       const result = this.plan(r, a)
       if (!a.dispatch) return result
-      return this.chain(r, a.dispatch)
+      return { ...(await this.chain(r, a.dispatch)), warnings: result.warnings }
     }
     if (name === 'discover') {
       const d = r.discovery

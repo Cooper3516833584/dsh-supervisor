@@ -1,8 +1,15 @@
 import { parse } from '@babel/parser'
 import { createHash } from 'node:crypto'
 const hash = (x) => createHash('sha256').update(x).digest('hex')
+const canonical = (x) =>
+  JSON.stringify(x, (k, v) =>
+    /^(start|end|loc|extra|innerComments|leadingComments|trailingComments|comments|tokens)$/.test(k)
+      ? undefined
+      : v,
+  )
 function name(x) {
   if (!x) return ''
+  if (x.type === 'TSAsExpression') return name(x.expression)
   if (x.type === 'ThisExpression') return 'this'
   if (x.type === 'MemberExpression' || x.type === 'OptionalMemberExpression')
     return name(x.object) + '.' + (x.computed ? '?' : name(x.property))
@@ -20,10 +27,8 @@ export function js(file, text) {
   // Hash module initialization and exported signatures separately from function bodies.
   const moduleParts = tree.program.body.map((x) => {
     const decl = x.declaration || x
-    return text.slice(
-      x.start,
-      decl.type === 'FunctionDeclaration' && decl.body ? decl.body.start : x.end,
-    )
+    const stripped = decl.type === 'FunctionDeclaration' ? { ...decl, body: null } : decl
+    return canonical(x.declaration ? { ...x, declaration: stripped } : stripped)
   })
   const out = [['Module', '', 1, 1, '', hash(JSON.stringify(moduleParts))]]
   function walk(n, parent, scope) {
@@ -45,19 +50,48 @@ export function js(file, text) {
         (/CallExpression/.test(parent?.type) ? parent.arguments?.[0]?.value : null) ||
         '<anonymous>'
       const full = scope ? scope + '.' + local : String(local)
-      emit(n.type, full, hash(text.slice(n.start, n.end)))
+      emit(n.type, full, hash(canonical(n)))
+      if (n.superClass) emit('Base', full, name(n.superClass))
       scope = full
+      for (const arg of n.params || []) {
+        const t = arg.typeAnnotation?.typeAnnotation?.typeName
+        if (t) emit('Receiver', name(arg), name(t))
+      }
     }
     if (n.type === 'ImportDeclaration')
       for (const x of n.specifiers)
-        emit('Import', x.local.name, n.source.value + '.' + (x.imported?.name || 'default'))
+        emit(
+          'Import',
+          x.local.name,
+          n.source.value +
+            '.' +
+            (x.imported?.name || (x.type === 'ImportNamespaceSpecifier' ? '*' : 'default')),
+        )
     if (
       n.type === 'VariableDeclarator' &&
       n.init?.callee?.name === 'require' &&
       n.init.arguments[0]?.value
-    )
-      emit('Import', name(n.id), n.init.arguments[0].value)
-    if (/^(?:Optional)?CallExpression$/.test(n.type)) {
+    ) {
+      const src = n.init.arguments[0].value
+      if (n.id.type === 'ObjectPattern') {
+        for (const x of n.id.properties)
+          if (x.key) emit('Import', name(x.value), src + '.' + name(x.key))
+      } else emit('Import', name(n.id), src + '.*')
+    }
+    if (n.type === 'VariableDeclarator' || n.type === 'AssignmentExpression') {
+      const v = n.init || n.right,
+        id = n.id || n.left,
+        key = name(id)
+      if (!scope && key) emit('Binding', key)
+      if (v?.type === 'NewExpression') emit('Receiver', key, name(v.callee))
+      else if (v?.type === 'Identifier' || v?.type === 'MemberExpression') emit('Alias', key, name(v))
+      else if (v?.type === 'ArrayExpression') emit('Receiver', key, '@builtin')
+      else if (v?.type === 'CallExpression' && v.callee?.name !== 'require')
+        emit('Receiver', key, name(v.callee) + '()')
+    }
+    if (n.type === 'ExportDefaultDeclaration' && n.declaration?.id)
+      emit('Default', name(n.declaration.id))
+    if (/^(?:(?:Optional)?CallExpression|NewExpression)$/.test(n.type)) {
       const fn = name(n.callee) || '?'
       emit('Call', fn)
       if (/^(?:it|test|describe)\.(?:skip|todo|only)$|^(?:xit|xdescribe|xtest)$/.test(fn))

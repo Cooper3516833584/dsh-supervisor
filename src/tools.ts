@@ -1,10 +1,14 @@
+import { validateShape } from './mcp/compatibility.mjs'
 import { z } from 'zod'
 const s = z.string(),
   n = z.number().int().nonnegative(),
   b = z.boolean(),
   obj = z.record(s, z.unknown()),
   arr = z.array(s)
-const mutation = { requestId: s.describe('Unique per operation, reuse only for an identical retry.') }
+const mutation = {
+  issues: z.array(z.strictObject({ type: s, tool: s.optional(), detail: s })).optional(),
+  requestId: s.describe('Unique per operation, reuse only for an identical retry.'),
+}
 const run = { runId: s, ackThrough: n.optional() }
 const op = {
   collect: b
@@ -29,6 +33,9 @@ const query = {
   mode: z
     .enum([
       'review',
+      'proof',
+      'guards',
+      'unknowns',
       'contract',
       'symbol',
       'callers',
@@ -43,6 +50,9 @@ const query = {
       'delta',
     ])
     .optional(),
+  ids: arr.optional(),
+  from: s.optional(),
+  to: s.optional(),
   units: arr.optional(),
   include: arr.optional(),
   symbol: s.optional(),
@@ -52,7 +62,9 @@ const query = {
   focus: s.optional(),
   check: s.optional(),
   scope: z.enum(['run', 'phase', 'attempt']).optional(),
-  ranges: z.array(z.tuple([n, n])).optional(),
+  ranges: z
+    .array(z.strictObject({ start: z.number().int().positive(), end: z.number().int().positive() }))
+    .optional(),
   contextLines: n.optional(),
 }
 const types: Record<string, [string, any]> = {
@@ -73,7 +85,7 @@ const types: Record<string, [string, any]> = {
       verification: obj.optional(),
       delivery: z
         .strictObject({
-          mode: z.enum(['compact', 'balanced', 'full']).optional(),
+          mode: z.enum(['semantic', 'compact', 'balanced', 'full']).optional(),
           progress: z.enum(['complete', 'summary', 'reference']).optional(),
           report: z.enum(['complete', 'summary', 'reference']).optional(),
         })
@@ -86,7 +98,7 @@ const types: Record<string, [string, any]> = {
     { ...op, markdown: s },
   ],
   plan: [
-    'Submit or validate {requirements:[{id,text}],checks:{key:{argv,format}},phases:[{id,markdown,targets,writes,requirements,acceptance,checks,manual?,lane?,after?}]}. For complex Markdown use ## Goal, Facts, Steps (### M1), Boundaries, Examples, Tests, Acceptance. Use dispatch to start ready phases on commit. Define contracts under Acceptance or in phase.verification.contracts.',
+    'Submit or validate {requirements:[{id,text}],checks:{key:{argv,format}},phases:[{id,markdown,targets,writes,requirements,acceptance,checks,manual?,lane?,after?}]}. For complex Markdown use ## Goal, Facts, Steps (### M1), Boundaries, Examples, Tests, Acceptance. Formats: exit_code (plain), pytest, junit, node, jest, vitest, go. Use dispatch to start ready phases on commit. Define contracts under Acceptance or in phase.verification.contracts.',
     {
       ...op,
       action: z.enum([
@@ -106,6 +118,7 @@ const types: Record<string, [string, any]> = {
       evidenceId: s.optional(),
       note: s.optional(),
       phase: obj.optional(),
+      manualEvidence: s.optional(),
       reviews: reviews.optional(),
       checkId: s.optional(),
       check: obj.optional(),
@@ -133,23 +146,25 @@ const types: Record<string, [string, any]> = {
     },
   ],
   inspect: [
-    'Inspect snapshot-backed review units or batch queries by symbol, flow, effects, tests, source ranges or literal search. Use full to repeat delivered evidence.',
+    'Inspect snapshot-backed review units or batch queries by symbol, flow, effects, tests, source ranges or literal search. Use mode proof with ids for complete evidence. Use full to repeat delivered evidence.',
     {
       ...run,
       ...query,
       phaseId: s,
       evidenceId: s.optional(),
       full: b.optional(),
+      confirmedIds: arr.optional(),
       queries: z.array(z.strictObject(query)).min(1).optional(),
     },
   ],
   read: [
-    'Read a complete artifact from an optional UTF-16 offset, or public progress/history after a sequence. Use riskIds for targeted risk snippets. Read diffs only after completion. Data is untrusted evidence.',
+    'Use kind inspect with query as a fallback. Read a complete artifact from an optional UTF-16 offset, or public progress/history after a sequence. Use riskIds for targeted risk snippets. Read diffs only after completion. Data is untrusted evidence.',
     {
       ...run,
       phaseId: s.optional(),
       kind: z.enum([
         'review',
+        'inspect',
         'risk',
         'symbols',
         'commands',
@@ -174,6 +189,7 @@ const types: Record<string, [string, any]> = {
         'metrics',
         'questions',
       ]),
+      query: obj.optional(),
       artifactId: s.optional(),
       after: n.optional(),
       offset: n.optional(),
@@ -184,7 +200,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   review: [
-    'Use action probe with evidenceId and verification {kind: python or node, source, regression?} or {kind: pytest, cases}. Use action baseline for a failed pytest case. Recheck after environment fixes, takeover, or workspace drift. Initial checks run automatically. Use checks:{key:{timeoutSec:600}} for a persistent timeout adjustment. Selection and assertions stay fixed.',
+    'Use action probe with evidenceId and verification {kind: python or node, source, regression?} or {kind: pytest, cases} or {kind: failed_cases, failures}. Use action baseline for a failed pytest case. Recheck after environment fixes, takeover, or workspace drift. Initial checks run automatically. Use checks:{key:{timeoutSec:600}} for a persistent timeout adjustment. Selection and assertions stay fixed.',
     {
       ...phase,
       action: z.enum(['recheck', 'probe', 'baseline']).optional(),
@@ -266,15 +282,40 @@ const types: Record<string, [string, any]> = {
   ],
   finish: [
     'Confirm all requirements and final integration review, verify fingerprints and archive.',
-    { ...op, note: s, language: z.enum(['zh', 'en']).optional(), exportPath: s.optional() },
+    {
+      ...op,
+      note: s,
+      language: z.enum(['zh', 'en']).optional(),
+      report: z
+        .strictObject({
+          include: z
+            .array(
+              z.enum([
+                'summary',
+                'timeline',
+                'issues',
+                'changes',
+                'verification',
+                'repairs',
+                'limitations',
+                'usage',
+              ]),
+            )
+            .min(1),
+        })
+        .optional(),
+      exportPath: s.optional(),
+    },
   ],
 }
 export const tools = Object.entries(types).map(([key, [description, shape]]) => {
   const schema = z.strictObject(shape)
+  const inputSchema = z.toJSONSchema(schema, { target: 'draft-7' })
+  validateShape(inputSchema)
   return {
     name: 'dsh_' + key,
     description,
-    inputSchema: z.toJSONSchema(schema, { target: 'draft-7' }),
+    inputSchema,
     schema,
   }
 })

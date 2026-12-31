@@ -85,7 +85,7 @@ try {
     goal: 'Test a single local fixture. Do not access any other directory, network or services.',
     workspace,
     complexity: 'simple',
-    discovery: live ? 'skip' : 'required',
+    discovery: 'required',
     notificationMode: 'auto',
   })
   runId = init.runId
@@ -99,14 +99,17 @@ try {
         ? ['deepseek-account', 'deepseek-official'].includes(init.provider)
         : init.provider === 'offline-probe',
   )
-  if (!live) {
+  {
     const batch = await call('discover', {
-      markdown: 'Survey this read-only fixture. List files and stop immediately.',
+      markdown: live
+        ? 'Read format.js in this directory without writing anything. Report the export and current behavior, then stop.'
+        : 'Survey this read-only fixture. List files and stop immediately.',
     })
     assert.equal(batch.active, 0)
     assert.equal(batch.events[0]?.kind, 'review_ready')
     const inventory = await call('read', { kind: 'inventory' })
-    assert.equal(inventory.text, 'Fixture complete.')
+    if (live) assert.match(inventory.text, /format/i)
+    else assert.equal(inventory.text, 'Fixture complete.')
     await call('decide', {
       phaseId: 'DISCOVERY',
       decision: 'accept',
@@ -227,6 +230,37 @@ try {
               finding: 'Checked the formatter source, trim, uppercase and four independent inputs.',
             })
         }
+        if (live && !repaired) {
+          nextBatch = await call('decide', {
+            phaseId: 'A',
+            decision: 'reject',
+            evidenceId: ev.evidenceId,
+            reviews,
+            note: 'The scalar formatter is verified. Complete the second fixture requirement in the same session.',
+            markdown:
+              'Keep the verified scalar function in format.js unchanged. Add module.exports.many = values => values.map(module.exports) in format.js for array inputs. Do not change any other files. Test with [" a ",null] expecting ["A",""]. Report the result and stop.',
+          })
+          repaired = true
+          continue
+        }
+        if (live) {
+          assert(
+            ev.replayedProbes?.some((x) => x.ok && x.contract === 'C01'),
+            'Expected fresh independent evidence after repair',
+          )
+          const extra = await call('review', {
+            phaseId: 'A',
+            action: 'probe',
+            evidenceId: ev.evidenceId,
+            verification: {
+              kind: 'node',
+              source:
+                'require("node:assert/strict").deepEqual(require("./format.js").many([" a ",null]),["A",""])',
+            },
+          })
+          assert(extra.ok)
+          console.log('Verified repair, automatic probe replay and array formatting')
+        }
         await call('decide', {
           reviews,
           decision: 'accept',
@@ -240,7 +274,7 @@ try {
     }
   }
   assert(done)
-  if (!live) assert(repaired)
+  assert(repaired)
   const m = await call('read', { kind: 'metrics' })
   assert.equal(m.waits, undefined)
   const stats = await call('usage', { detail: 'full' })
@@ -249,7 +283,10 @@ try {
   if (!live) assert.equal(hit, 2)
   if (live) assert(stats.dsh.totalTokens > 0)
   console.log('Merged progress:', progress, 'collections:', m.collections.calls, 'standalone waits: 0')
-  console.log(await call('finish', { note: 'Isolated verification passed.' }))
+  const finish = await call('finish', { note: 'Isolated verification passed.' })
+  assert.equal(finish.state, 'DONE')
+  for (const f of finish.reports) assert(fs.existsSync(path.join(finish.archive, f)))
+  console.log('Archive verified', finish.reports.length, 'reports')
 } catch (error) {
   if (runId) await call('control', { phaseId: 'A', action: 'pause' }).catch(() => {})
   throw error

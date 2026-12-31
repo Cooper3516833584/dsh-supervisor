@@ -438,6 +438,9 @@ export async function verify(
       if (r.ok) delete r.tail
     }
     r.diagnosis = diagnose(r, prior)
+    for (const x of r.diagnosis.cases)
+      if (['failed', 'error'].includes(x.status))
+        x.failureId = 'F' + fingerprint([key, x.id, x.fingerprint]).slice(0, 14)
     if (prior && r.ok)
       for (const x of r.diagnosis.cases)
         if (x.kind === 'EXISTING_FAILURE') {

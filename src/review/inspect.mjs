@@ -25,6 +25,9 @@ export async function inspect(engine, r, p, a) {
     data = {},
     seen = new Set(),
     ledger = (p.ledger ??= {})
+  for (const id of a.confirmedIds || []) {
+    need(ledger[id]?.version === p.reviewId, 'Only current evidence may be confirmed')
+  }
   let g
   const text = new Map()
   function source(file) {
@@ -42,12 +45,18 @@ export async function inspect(engine, r, p, a) {
     }
     return text.get(file)
   }
-  function put(type, value, force = false) {
-    const id = type + fingerprint(value).slice(0, 14)
+  function put(type, value, force = false, reference) {
+    const id = reference || type + fingerprint(value).slice(0, 14)
+    if (force && data[id]?.alreadyDelivered) data[id] = value
     if (!seen.has(id)) {
       seen.add(id)
       if (!a.full && !force && ledger[id]?.version === p.reviewId)
-        data[id] = { alreadyDelivered: true, expandWith: 'full' }
+        data[id] = {
+          alreadyDelivered: true,
+          confirmed: !!ledger[id].confirmed,
+          version: p.reviewId,
+          expandWith: 'full',
+        }
       else data[id] = value
     }
     return id
@@ -64,10 +73,83 @@ export async function inspect(engine, r, p, a) {
       )
     if (q.contract) need(units.length, 'Unknown contract')
     let value
-    if (mode === 'source') {
+    if (mode === 'proof') {
+      need(Array.isArray(q.ids) && q.ids.length, 'Supply evidence IDs')
+      const visit = (id) => {
+        if (!Object.hasOwn(review.evidence, id)) {
+          const found = ledger[id]
+          need(found?.version === p.reviewId && found.file && found.start, 'Unknown evidence reference')
+          const { file, start, end = start } = found
+          put(
+            '',
+            {
+              file,
+              start,
+              end,
+              text: scrub(
+                source(file)
+                  .slice(start - 1, end)
+                  .join('\n'),
+              ),
+            },
+            true,
+            id,
+          )
+          return id
+        }
+        const entry = review.evidence[id]
+        put('', entry, true, id)
+        if (entry.refs) for (const child of entry.refs) visit(child)
+        return id
+      }
+      value = q.ids.map(visit)
+    } else if (mode === 'unknowns') {
+      const refs = new Set(q.symbol ? [q.symbol] : units.flatMap((u) => u.roots))
+      value = Object.entries(review.unknowns || {})
+        .filter(([k]) => refs.has(k) || (q.symbol && k.endsWith('::' + q.symbol)))
+        .flatMap(([, v]) => v)
+    } else if (mode === 'flow' && (q.from || q.to)) {
+      need(q.from && q.to, 'Supply both endpoints')
+      if (!g) g = graph((await buildIndex(store, r, spec, manifest, new Map())).entries, r.analysis)
+      const start = g.resolve(q.from),
+        end = g.resolve(q.to)
+      const up = new Set(g.reach(end, 'up', Infinity)),
+        down = new Set(g.reach(start, 'down', Infinity))
+      need(start.length, 'Unknown flow origin')
+      const unknowns = [...down].flatMap((k) => g.uncertain.get(k) || [])
+      const endpointCalls = [...down].flatMap((k) =>
+        (g.nodes.get(k) || [])
+          .filter((row) => row.kind === 'Call' && (row.name === q.to || row.name.endsWith('.' + q.to)))
+          .map((row) => ({ from: k, call: row.name, line: row.line })),
+      )
+      if (!end.length)
+        for (const k of g.reach(
+          endpointCalls.map((x) => x.from),
+          'up',
+          Infinity,
+        ))
+          if (down.has(k)) up.add(k)
+      value = {
+        start,
+        end,
+        edges: g.edges.filter((x) => down.has(x.from) && up.has(x.to)),
+        endpointCalls,
+        unknowns,
+        controls: [...down]
+          .filter((id) => up.has(id))
+          .map((id) => ({
+            id,
+            records: (g.nodes.get(id) || []).filter(
+              (x) => x.effect || ['Guard', 'Write', 'Exit', 'Await', 'Cleanup'].includes(x.kind),
+            ),
+          })),
+        complete: false,
+      }
+    } else if (mode === 'source') {
       const lines = source(q.file)
       const ranges = q.ranges || [[1, lines.length]]
-      value = ranges.map(([start, end]) => {
+      value = ranges.map((range) => {
+        const [start, end] = Array.isArray(range) ? range : [range.start, range.end]
         need(
           Number.isSafeInteger(start) &&
             Number.isSafeInteger(end) &&
@@ -106,6 +188,7 @@ export async function inspect(engine, r, p, a) {
     else if (mode === 'delta')
       value = {
         files: review.attempt,
+        reasons: Object.fromEntries(units.map((u) => [u.id, u.reasons])),
         open: units.filter((x) => !x.inherited).map((x) => x.id),
         inherited: units.filter((x) => x.inherited).map((x) => x.id),
       }
@@ -120,7 +203,7 @@ export async function inspect(engine, r, p, a) {
           const node = g.definitions.get(id)
           const rows = g.nodes.get(id) || []
           const records = rows.filter((x) =>
-            q.focus === 'guards'
+            mode === 'guards' || q.focus === 'guards'
               ? x.kind === 'Guard'
               : mode === 'effects'
                 ? x.effect
@@ -145,7 +228,7 @@ export async function inspect(engine, r, p, a) {
                     ),
                   })
                 : undefined,
-            records,
+            records: mode === 'symbol' && !q.focus && node ? undefined : records,
             unknown: g.unknown.get(id),
           }
         })
@@ -153,6 +236,7 @@ export async function inspect(engine, r, p, a) {
       const fields = {
         flow: ['guards', 'writes', 'effects', 'hints', 'relations'],
         effects: ['effects', 'hints'],
+        guards: ['guards'],
         tests: ['cases', 'assertions'],
         contract: ['contract', 'cases', 'assertions', 'warnings'],
         review: q.include || ['changes', 'callers', 'guards', 'effects', 'tests', 'uncertainties'],
@@ -171,12 +255,26 @@ export async function inspect(engine, r, p, a) {
         const v = { unit: u.id, title: u.title, status: u.status, inherited: u.inherited }
         for (const k of fields.flatMap((f) => map[f] || [f])) {
           need(Object.hasOwn(u, k), 'Unknown evidence section ' + k)
-          if (k === 'refs') v.refs = u.refs.map((key) => put(key[0], review.evidence[key], !!q.units))
+          if (k === 'refs') v.refs = u.refs.map((key) => put('', review.evidence[key], !!q.units, key))
           else if (k === 'contract') v.contract = review.contracts.find((x) => x.id === u.contract)
           else if (k === 'assertions' || k === 'guards' || k === 'effects' || k === 'writes') {
             v[k] = u[k].map(([symbol, line, ...meta]) => {
               const file = symbol.split('::')[0]
-              return [symbol, put('E', { file, line, text: scrub(source(file)[line - 1]) }), ...meta]
+              const end = Number.isInteger(meta.at(-1)) ? meta.at(-1) : line
+              return [
+                symbol,
+                put('E', {
+                  file,
+                  line,
+                  end,
+                  text: scrub(
+                    source(file)
+                      .slice(line - 1, end)
+                      .join('\n'),
+                  ),
+                }),
+                ...meta,
+              ]
             })
           } else v[k] = u[k]
         }
@@ -190,12 +288,21 @@ export async function inspect(engine, r, p, a) {
     const file = data[id]?.file
     ledger[id] = {
       version: p.reviewId,
+      confirmed: ledger[id]?.version === p.reviewId && !!ledger[id].confirmed,
       time: Date.now(),
       file: file || ledger[id]?.file,
       start: data[id]?.start ?? data[id]?.line ?? ledger[id]?.start,
       end: data[id]?.end ?? ledger[id]?.end,
     }
   }
+  for (const id of a.confirmedIds || []) ledger[id].confirmed = true
+  const metrics = (r.reviewMetrics ??= {})
+  metrics.sourceQueries =
+    (metrics.sourceQueries || 0) + queries.filter((q) => q.mode === 'source').length
+  metrics.queries = (metrics.queries || 0) + queries.length
+  metrics.duplicates =
+    (metrics.duplicates || 0) + Object.values(data).filter((v) => v.alreadyDelivered).length
+  metrics.expandedBytes = (metrics.expandedBytes || 0) + Buffer.byteLength(JSON.stringify(data))
   store.save(r)
   return { evidenceId, results, data }
 }

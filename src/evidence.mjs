@@ -138,6 +138,32 @@ export async function enrich(store, r, p, spec, e) {
   if (p.id === 'DISCOVERY') packet.inventory = inventory(store.load(r.id, p.report), index.entries)
   if (index.error || index.unavailable.some((f) => changedSet.has(f))) e.manual = true
   p.reviewId = e.reviewId = store.put(r, p, 'review', review)
+  const metrics = (r.reviewMetrics ??= {})
+  const inc = (key, n = 1) => {
+    metrics[key] = (metrics[key] || 0) + n
+  }
+  inc('deliveries')
+  inc('generatedEvidenceBytes', Buffer.byteLength(JSON.stringify(review)))
+  inc('defaultPacketBytes', Buffer.byteLength(JSON.stringify(packet)))
+  inc('resolvedEdges', review.relations.length)
+  inc('ambiguousCalls', review.resolution?.POSSIBLE || 0)
+  for (const unit of review.units) {
+    if (p.unitReviews?.[unit.id]) {
+      inc('unitsPreviouslyVerified')
+      inc(unit.inherited ? 'unitsInherited' : 'unitsReopened')
+      if (!unit.inherited)
+        for (const reason of unit.reasons) {
+          const counts = (metrics.reopenReasons ??= {})
+          counts[reason] = (counts[reason] || 0) + 1
+        }
+    } else inc('unitsCreated')
+  }
+  for (const check of e.results) {
+    for (const c of check.diagnosis?.cases || []) {
+      if (c.reproduced || c.kind === 'BASELINE_UNAVAILABLE') inc('baselineComparisons')
+      if (c.reproduced) inc('baselineReproduced')
+    }
+  }
   p.commands = []
   p.probes = []
   p.ledger = {}

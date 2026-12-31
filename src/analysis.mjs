@@ -12,7 +12,7 @@ export function symbols(file, text, python = undefined) {
   const out = []
   try {
     if (/\.pyi?$/.test(file)) return python || null
-    if (/\.mdx?$/i.test(file)) {
+    if (/\.mdx?(?:\.example)?$/i.test(file)) {
       text.split('\n').forEach((s, i) => {
         if (/^#{1,6}\s/.test(s)) out.push(['Heading', scrub(s), i + 1, i + 1])
       })

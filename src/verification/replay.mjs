@@ -91,28 +91,7 @@ function selector(id, files, cwd) {
   }
   if (matches.length === 1 && !matches[0].selector.startsWith('-')) return matches[0]
 }
-function runner(check, nodes) {
-  const [exe, ...args] = check.argv
-  const python = /^(?:python(?:[0-9.]+)?|py)(?:\.exe)?$/i.test(path.basename(exe))
-  const valid = python
-    ? args[0] === '-m' && args[1] === 'pytest'
-    : /^pytest(?:\.exe)?$/i.test(path.basename(exe))
-  need(valid, 'Unsupported pytest invocation')
-  const rest = args.slice(python ? 2 : 0)
-  need(
-    rest.every(
-      (x) =>
-        /^-(?:q+|v+|s|x|ra)$|^--(?:disable-warnings|tb=\w+)$/.test(x) ||
-        (!x.startsWith('-') && !path.isAbsolute(x) && !x.split(/[\\/]/).includes('..')),
-    ),
-    'Custom selection requires an explicit preflight baseline',
-  )
-  return {
-    ...check,
-    argv: [exe, ...(python ? ['-m', 'pytest'] : []), ...rest.filter((x) => x.startsWith('-')), ...nodes],
-    passPattern: undefined,
-  }
-}
+import { pytestRunner } from './command.mjs'
 function normalized(c, dir) {
   return caseInfo(
     c.id,
@@ -138,23 +117,19 @@ export async function replay(engine, r, p, spec, e, plan, force = false) {
       continue
     const failures = res.diagnosis.cases.filter((x) => x.kind === 'NO_BASELINE')
     if (!failures.length) continue
-    if (failures.length > (r.verification?.maxBaselineCases ?? Infinity)) {
-      res.diagnosis.baseline = 'BASELINE_UNAVAILABLE: use a preflight baseline for a large failing suite'
-      continue
-    }
     const nodes = []
     for (const x of failures) {
       const mapping = selector(x.id, e.after, c.cwd)
       if (!mapping) {
-        x.baseline = 'BASELINE_UNAVAILABLE'
+        x.kind = x.baseline = 'BASELINE_UNAVAILABLE'
         continue
       }
       if (!Object.hasOwn(files, mapping.file)) {
-        x.kind = 'NEW_REGRESSION'
+        x.kind = 'NEW_TEST_FAILURE'
         continue
       }
       if (files[mapping.file] !== e.after[mapping.file]) {
-        x.baseline = 'TEST_CHANGED'
+        x.kind = x.baseline = 'TEST_CHANGED'
         continue
       }
       nodes.push({ ...mapping, x })
@@ -164,7 +139,7 @@ export async function replay(engine, r, p, spec, e, plan, force = false) {
   if (!items.length) return
   for (const { c, res, nodes } of items) {
     try {
-      const run = runner(
+      const run = pytestRunner(
         c,
         nodes.map((x) => x.selector),
       )
@@ -201,6 +176,7 @@ export async function replay(engine, r, p, spec, e, plan, force = false) {
         }
       })
     } catch (err) {
+      for (const { x } of nodes) x.kind = x.baseline = 'BASELINE_UNAVAILABLE'
       res.diagnosis.baseline = 'BASELINE_UNAVAILABLE: ' + scrub(err.message)
     }
   }
@@ -243,9 +219,60 @@ export function acceptance(e, a, policy = {}) {
     a.acknowledgedBaselineFailures.every((k) => ids.includes(k))
   )
 }
-export async function probe(engine, r, p, spec, a) {
-  need(p.state === 'REVIEW' && a.evidenceId === p.evidence, 'Use a completed current review')
-  const v = a.verification
+export async function probe(engine, r, p, spec, a, rerunning = false) {
+  const started = Date.now()
+  need(
+    p.state === (rerunning ? 'VERIFYING' : 'REVIEW') && a.evidenceId === p.evidence,
+    'Use a completed current review',
+  )
+  const v = structuredClone(a.verification)
+  const e = engine.store.load(r.id, p.evidence)
+  if (v) {
+    delete v.checkKey
+    delete v.selectors
+    delete v.expectedIds
+  }
+  const aliases = {
+    custom_node: 'node',
+    custom_python: 'python',
+    regression_confirmation: 'pytest',
+    original_comparison: 'pytest',
+  }
+  if (v && Object.hasOwn(aliases, v.kind)) {
+    if (v.kind.endsWith('_comparison') || v.kind.endsWith('_confirmation')) v.regression = true
+    v.kind = aliases[v.kind]
+  }
+  if (v?.kind === 'changed_tests') {
+    v.kind = 'pytest'
+    v.cases = e.changed.filter(
+      (f) => /(^|\/)(?:test_[^/]+|[^/]+_test)\.py$/.test(f) && !e.outside.includes(f),
+    )
+  }
+  if (v?.kind === 'failed_cases' || (v?.kind === 'pytest' && v.failures)) {
+    const wanted = v.failures && new Set(v.failures)
+    const matches = e.results.flatMap((x) =>
+      x.diagnosis.cases
+        .filter((c) => c.failureId && (!wanted || wanted.has(c.failureId)))
+        .map((c) => ({ x, c })),
+    )
+    need(
+      matches.length &&
+        (!wanted || matches.length === wanted.size) &&
+        new Set(matches.map((m) => m.x.key)).size === 1,
+      'Use current failure IDs from one pytest runner',
+    )
+    const check = r.plan.checks[matches[0].x.key]
+    need(check.format === 'pytest', 'Use a pytest check')
+    const manifest = engine.store.load(r.id, engine.store.load(r.id, p.reviewId).snapshotId)
+    const paths = matches.map(({ c }) => selector(c.id, manifest, check.cwd))
+    need(paths.every(Boolean), 'Specify unambiguous case selectors')
+    v.kind = 'pytest'
+    v.cases = paths.map((x) => x.file + '::' + x.selector.split('::').slice(1).join('::'))
+    v.checkKey = matches[0].x.key
+    v.selectors = paths.map((x) => x.selector)
+    v.expectedIds = matches.map((x) => x.c.id)
+    v.regression = !!(v.compareOriginal || v.regression)
+  }
   need(
     v && ['python', 'node', 'pytest'].includes(v.kind),
     'Use trusted python, node or pytest verification',
@@ -255,7 +282,6 @@ export async function probe(engine, r, p, spec, a) {
     v.timeoutSec == null || (Number.isInteger(v.timeoutSec) && v.timeoutSec > 0 && v.timeoutSec <= 600),
     'Invalid probe timeout',
   )
-  const e = engine.store.load(r.id, p.evidence)
   const check = async () => {
     const files = await engine.scan(p, spec)
     need(
@@ -285,7 +311,7 @@ export async function probe(engine, r, p, spec, a) {
     const res = await execute(
       work,
       {
-        argv,
+        ...(pytest && v.checkKey ? pytestRunner(r.plan.checks[v.checkKey], v.selectors) : { argv }),
         privateTemp: true,
         format: pytest ? 'pytest' : undefined,
         timeoutSec: v.timeoutSec || 120,
@@ -293,7 +319,12 @@ export async function probe(engine, r, p, spec, a) {
       temp,
     )
     return {
-      ok: !!res.ok && !res.tests?.skipped,
+      ok:
+        !!res.ok &&
+        !res.tests?.skipped &&
+        (!v.expectedIds ||
+          (res.tests?.cases.length === v.expectedIds.length &&
+            v.expectedIds.every((id) => res.tests.cases.some((c) => c.id === id)))),
       code: res.code,
       tests: res.tests?.cases,
       issue: res.issue,
@@ -319,7 +350,18 @@ export async function probe(engine, r, p, spec, a) {
     result.ok = result.regressionConfirmed
   }
   await check()
+  const elapsed = Date.now() - started
+  p.stats.probeMs = (p.stats.probeMs || 0) + elapsed
+  p.stats.probeCalls = (p.stats.probeCalls || 0) + 1
   const record = {
+    reusable: !!(
+      result.ok &&
+      !v.checkKey &&
+      !v.failures &&
+      (!v.source || v.source === scrub(v.source)) &&
+      v.reuse !== false
+    ),
+    replayed: rerunning,
     id: 'P' + randomUUID(),
     contract: a.contract,
     evidenceId: p.evidence,
