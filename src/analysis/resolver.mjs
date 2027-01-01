@@ -177,6 +177,7 @@ export function effectType(name, extra = []) {
     [/^(?:create_task|enqueue|schedule|settimeout|setinterval|call_later)/, 'SCHEDULE'],
     [/^(?:kick|ban|approve|grant|revoke|authorize)/, 'PERMISSION'],
     [/^(?:delete|remove|unlink|rmdir|drop)/, 'DELETE'],
+    [/^(?:append|push|add_record|record|observe|remember|track|log_event)/, 'STATE_WRITE'],
     [/^(?:transition|set_state|set_status|submit)/, 'STATE'],
   ])
     if (pattern.test(method)) return label

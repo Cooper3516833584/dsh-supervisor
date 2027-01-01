@@ -35,8 +35,16 @@ def scan(src):
    name=typename(n.func) or '?'
    if isinstance(n.func,ast.Attribute) and isinstance(n.func.value,ast.Call):name=(typename(n.func.value.func) or '?')+'().'+n.func.attr
    emit('Call',name,n,scope)
+   if name.split('.')[-1]=='get' and n.args and isinstance(n.args[0],ast.Constant) and isinstance(n.args[0].value,str):emit('Field',n.args[0].value,n,scope)
+   for arg in [*n.args,*[k.value for k in n.keywords]]:
+    if isinstance(arg,(ast.Name,ast.Attribute)) and (name.split('.')[-1][:1].isupper() or any(x in name.lower() for x in ['register','listen','subscribe','callback','schedule','connect','attach','hook','add_']) or name.split('.')[-1]=='on'):emit('Callback',typename(arg),arg,scope,name)
    if name.split('.')[-1] in ('skip','skipTest','xfail'):emit('Bypass',name,n,scope)
    if name.split('.')[-1].startswith('assert') or name.endswith('.raises'):emit('Assert',name,n,scope)
+  elif isinstance(n,(ast.comprehension,ast.For)) and isinstance(n.iter,(ast.Tuple,ast.List,ast.Set)):
+   for child in n.iter.elts:
+    if isinstance(child,ast.Constant) and isinstance(child.value,str):emit('FieldAlternative',child.value,child,scope,n.iter.lineno)
+  elif isinstance(n,ast.Attribute):emit('Field',n.attr,n,scope)
+  elif isinstance(n,ast.Subscript) and isinstance(n.slice,ast.Constant) and isinstance(n.slice.value,str):emit('Field',n.slice.value,n,scope)
   elif isinstance(n,ast.Assert):
    emit('Assert','assert',n,scope)
    if isinstance(n.test,ast.Constant) and n.test.value:emit('Bypass','constant assertion',n,scope)

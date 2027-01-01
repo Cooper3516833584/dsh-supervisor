@@ -1,5 +1,11 @@
 # Structured planning
 
+For an unfamiliar project set startDiscovery true on dsh_begin. Check important claims with dsh_inspect. Use dsh_read with {"kind":"facts","delivery":"D4","ids":["F2"],"include":["sources","relations"]} when needed. Check unresolved references. Never confirm superseded, stale or conflicting facts. In dsh_plan submit add {"discoveryReview":{"delivery":"D4","confirmed":["F2"],"finding":"The observed loader and actual exported signature agree.","resolution":"Explain any unknowns or conflicts and how they were resolved."}}. Include only independently verified IDs. Reference them in phase.facts. The resolution field is optional for clean discovery. Omit discoveryReview if already accepted separately.
+
+Before planning, use dsh_control with action reconcile_preparation and the discovery delivery for missing files from a verified copy. Unproven changes and changed originals block recovery. Check the supplemental inventory before proceeding.
+
+A phase.verification.contracts entry may include requirements, subjects, contexts, entryPoints, identityResolvers, expectedEffects and forbiddenEffects as arrays of strings and examples as an array. Give exact file::symbol references where available. Describe defaults, prohibited effects and alternate paths as appropriate.
+
 For a requested source copy pass prepare {"mode":"source_copy","destinationParent":"/absolute/existing/parent","namePrefix":"work"} to dsh_begin. For a selected subtree use specified_copy and paths such as ["src","tests","package.json"]. Verify required inputs, inspect the exclusions manifest by artifact ID, and work only in the returned workspace. The copier excludes common credentials, databases, links, dependency and cache directories. Explicitly select trusted paths for a project with other sensitive data. Never use a copy without user authorization.
 
 For a unique run send a single dsh_plan call. Adapt the following design to the verified architecture. Supply precise steps including interfaces, data flow, transition order, adverse inputs, concurrency, recovery, observable effects, tests and invariants wherever relevant. Pass only verified fact IDs. Values in interfaces, constraints, examples, compatibility, failureBehavior, boundaries and tests are strings. A check key references independent verification. Keep worker self-checks distinct.

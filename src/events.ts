@@ -43,12 +43,13 @@ export class Events {
         }
     }
     maintain(this)
-    const r = [...this.runs.values()]
-      .filter((x) => x.closed && !x.finalMeasurement && x.analysis)
-      .sort((a, b) => b.created - a.created)[0]
-    if (r) {
-      void measurement(this, r, { detail: 'full' }).catch(() => {})
-    }
+    if (ctx.config.measurement?.finalizeOnNextOpen !== false)
+      void (async () => {
+        for (const r of this.runs.values())
+          if (r.closed && !r.finalMeasurement && r.analysis) {
+            await measurement(this, r, { detail: 'full' }).catch(() => {})
+          }
+      })()
   }
   phases(r: Obj): Obj[] {
     return [...(r.discovery ? [r.discovery] : []), ...Object.values<Obj>(r.phases)]
@@ -91,6 +92,16 @@ export class Events {
           )
           data.progressCount = bundle.progress.length
         } else data.progress = bundle.progress
+      }
+      if (
+        data.inventory?.planning?.length &&
+        opts.mode === 'semantic' &&
+        r.view === 'agent' &&
+        !opts.progress &&
+        !opts.report
+      ) {
+        delete data.report
+        delete data.progress
       }
       if (reportId) p.bundleSent = p.dispatch
     }

@@ -3,7 +3,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json,os,shutil,subprocess,threading,uuid,sys,tempfile
 repo=Path(__file__).resolve().parent.parent
-temp=Path(tempfile.mkdtemp(prefix='host27-',dir=os.getenv('DSH_TEST_ROOT')))
+temp=Path(tempfile.mkdtemp(prefix='host28-',dir=os.getenv('DSH_TEST_ROOT')))
 home=temp/'codex'
 work=temp/'work'
 for d in [home,work,temp/'dsh',temp/'bench']:d.mkdir()
@@ -26,12 +26,17 @@ def fixture():
   result=yield tool,data
   return result
  assert bound.wait(20) and host_id
- assert (yield from call('status',hostThreadId=host_id))['thread']==host_id
+ status=yield from call('status')
+ if 'Missing host thread' in dumps(status):
+  print('Binding: explicit fallback',flush=True)
+  status=yield from call('status',hostThreadId=host_id)
+ else:print('Binding: automatic',flush=True)
+ assert status['thread']==host_id
  assert (yield from call('compare',baseline='pure',candidate='delegated'))['comparable']
  yield from call('storage',action='stats')
  start=yield from call('begin',view='structured',workspace=str(work),goal='Exercise the local fixture in this directory only.',complexity='simple',discovery='required')
  run['runId']=start['runId']
- assert start['version']=='2.7.0'
+ assert start['version']=='2.8.0'
  inv=yield from call('discover')
  yield from call('decide',delivery=inv['events'][0]['delivery'],decision='accept',note='Read-only inventory verified.',manualEvidence='No changes in source.',)
  plan={'requirements':[{'id':'R','text':'Check greeting'}],'phases':[{'id':'A','title':'Check greeting','steps':['ASK_FIRST. Ask a question about the fixture and report. Do not edit files.'],'examples':['greeting() returns hello'],'targets':['hello.py'],'writes':[],'requirements':['R'],'acceptance':['Read-only verification'],'manual':'Inspect greeting and run a probe.', 'verification':{'contracts':[{'id':'C01','priority':'critical','title':'Greeting','targets':['hello.py::greeting'],'invariants':['Return hello.']}] }}]}
@@ -58,6 +63,37 @@ def fixture():
  yield from call('decide',**phase,decision='accept',verified=[dict(units=[unit['id']],evidence=[probe['id']],finding='The greeting returned hello in an isolated Python test.')],note='Greeting verified',manualEvidence='Source and independent assertion matched.')
  assert (yield from call('finish',note='Verified on an isolated fixture.'))['state']=='DONE'
  assert 'measurementStatus' in (yield from call('usage'))
+ start=yield from call('begin',view='structured',workspace=str(work),goal='Read hello.py only. Report its behavior.',complexity='simple',startDiscovery=True,prepare={'mode':'source_copy','destinationParent':str(temp)})
+ run['runId']=start['runId']
+ assert start['prepared']['files']==1 and start['events'][0]['phase']=='DISCOVERY'
+ delivery=start['events'][0]['delivery']
+ copied=Path(start['prepared']['workspace']).resolve()
+ assert copied.parent==temp.resolve() and copied!=work and copied.name.startswith('work-')
+ (copied/'hello.py').unlink()
+ supplemental=yield from call('control',action='reconcile_preparation',delivery=delivery)
+ assert (copied/'hello.py').read_bytes()==(work/'hello.py').read_bytes()
+ assert supplemental['runId']==run['runId']
+ delivery=supplemental['events'][0]['delivery']
+ facts=yield from call('read',delivery=delivery,kind='facts')
+ assert len(facts)>0
+ plan['phases'][0]['steps']=['Read hello.py and report the result without editing.']
+ plan['phases'][0]['facts']=[facts[0]['id']]
+ result=yield from call('plan',action='submit',discoveryReview={'delivery':delivery,'confirmed':[facts[0]['id']],'finding':'Read-only inventory and copy verified.'},plan=plan,dispatch=['A'])
+ ev=result['events'][0]
+ assert ev['phase']=='A'
+ delivery=ev['delivery']
+ resume=yield from call('read',delivery=delivery,kind='resume_delivery',receivedSections=['execution'],view='agent')
+ assert 'End '+delivery in resume and '## execution' not in resume
+ data=yield from call('inspect',delivery=delivery,queries=[{'mode':m} for m in ['behavior','equivalent_paths','entrypoints','effect_sources','identity_resolution','policy_coverage','missing_assertions','changed_behavior','failure_identity']])
+ assert len(data['results'])==9 and all('value' in x for x in data['results'])
+ probe=yield from call('review',delivery=delivery,action='probe',contract='C01',verification={'kind':'configuration_matrix','entry':'hello.greeting','cases':[{'expected':'hello'}]})
+ assert probe['ok']
+ same=yield from call('review',delivery=delivery,action='probe',contract='C01',verification={'kind':'configuration_matrix','entry':'hello.greeting','cases':[{'expected':'hello'}]})
+ assert same['reused'] and same['id']==probe['id']
+ yield from call('decide',delivery=delivery,decision='accept',verified=[dict(units=[ev['units'][0]['id']],evidence=[probe['id']],finding='Isolated greeting invocation returned hello.')],manualEvidence='Read-only verification completed.')
+ assert (yield from call('finish',summary='Completed the second run.'))['state']=='DONE'
+ assert len((yield from call('usage',scope='task'))['attempts'])==1
+ assert (yield from call('usage',scope='phase',phaseId='A'))['scope']=='phase'
 
 def parse(raw):
  if raw.lstrip().startswith('# D') or '\n# D' in raw:return raw
@@ -92,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
       print('Code Mode names',list(tools),flush=True)
       value=None
     else:value=parse(out[-1]['text'] if isinstance(out,list) else out)
-    assert not value or 'error' not in value,str(value)[:300]
+    assert not value or 'error' not in value or (done==['status'] and 'Missing host thread' in dumps(value)),str(value)[:300]
    else:value=None
    try:
     if not last and code_mode:
@@ -165,6 +201,9 @@ if proc.returncode or failure:print(stderr[-600:])
 if failure:raise failure
 assert proc.returncode==0 and 'Skipping MCP tool' not in stderr
 executed=[x['item'] for x in reports if x.get('type')=='item.completed' and x.get('item',{}).get('type')=='mcp_tool_call']
-assert len(executed)==len(done) and all(t['status']=='completed' and not t['error'] for t in executed)
+assert len(executed)==len(done)
+verified=executed[1:] if done[:2]==['status','status'] else executed
+assert all(t['status']=='completed' and not t['error'] for t in verified)
+assert len({t['tool'] for t in verified})==16
 assert len(tools)==16 and set(tools)=={x['tool'] for x in executed}
-print('Real host calls succeeded:',len(executed),'unique tools:',len(tools))
+print('Real host calls succeeded:',len(verified),'unique tools:',len(tools))

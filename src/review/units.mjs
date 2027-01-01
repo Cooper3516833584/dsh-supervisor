@@ -1,3 +1,4 @@
+import { behaviorIndex } from '../analysis/behavior.mjs'
 import { sourceId } from './canonical.mjs'
 import { ordered } from './canonical.mjs'
 import { dependencyIndex } from './fingerprints.mjs'
@@ -42,6 +43,7 @@ export function graph(entries, config = {}) {
       if (n.kind !== 'Call') continue
       const { kind, to, candidates } = classify(from, n)
       counts[kind] = (counts[kind] || 0) + 1
+      if (to) n.target = to
       n.confidence = kind
       n.effectType = effectType(n.name, config.sideEffects)
       if (n.effectType) n.effect = true
@@ -166,6 +168,7 @@ export function inventory(report, entries, index = {}) {
     (x) => !['MATCHED', 'PLANNED', 'RUNTIME_PATH', 'UNIQUE_SHORT_PATH'].includes(x.status),
   )
   return {
+    sources: facts,
     references: facts.length,
     matched: facts.filter((f) => ['MATCHED', 'UNIQUE_SHORT_PATH'].includes(f.status)).length,
     planned: facts.filter((f) => f.status === 'PLANNED'),
@@ -288,6 +291,7 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
         u.roots.add(fn(x.file, s.name))
       if (!u.roots.size) u.roots.add(fn(x.file, ''))
     }
+  const behavior = behaviorIndex(g)
   const previous = p.unitReviews || {}
   const units = [],
     evidence = {},
@@ -397,6 +401,26 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
     if (unresolved.length) warnings.push('Unresolved calls require checking')
     if (index.unavailable.some((f) => roots.some((k) => k.startsWith(f + '::'))))
       warnings.push('Incomplete static analysis')
+    const coverage =
+      r.review?.behavioralPaths === false
+        ? undefined
+        : behavior(roots, item.contract, cases, assertions, lines, (id) => {
+            const d = g.definitions.get(id)
+            if (!d) return changed.has(id.split('::')[0])
+            return (
+              review.symbols.some(
+                (x) => x.file === d.file && x.name === d.name && x.side !== 'before',
+              ) || item.risks.some((x) => x.file === d.file && x.line >= d.line && x.line <= d.end)
+            )
+          })
+    if (coverage) {
+      item.dependencies = coverage.dependencies
+      for (const gap of coverage.gaps) {
+        if (gap.line) gap.source = excerpt(gap.site.split('::')[0], gap.line)
+        warnings.push(gap.kind)
+      }
+      if (coverage.gaps.length) item.level = Math.max(item.level, 2)
+    }
     const verdict = evaluate(roots, item, commands, cases, warnings, previous[item.id], e, r.review)
     const { hash, inherited } = verdict
     if (verdict.reasons.includes('ANALYSIS_GAP')) e.manual = true
@@ -437,6 +461,7 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
       risks: item.risks.map((x) => x.id),
       signals: unique(item.risks.map((x) => x.reason)),
       status,
+      behavior: coverage,
       assertionsFound: !!assertions.length,
       ...verdict,
       refs: [...refs],
@@ -467,7 +492,11 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
   review.unavailable = index.unavailable
   review.requirements = review.requirements.map((q) => ({
     ...q,
-    contracts: contracts.filter((c) => !c.requirement || c.requirement === q.id).map((c) => c.id),
+    contracts: contracts
+      .filter((c) =>
+        c.requirements ? c.requirements.includes(q.id) : !c.requirement || c.requirement === q.id,
+      )
+      .map((c) => c.id),
   }))
   return packet(review, index, r)
 }

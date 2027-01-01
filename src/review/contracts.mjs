@@ -41,11 +41,17 @@ export function contracts(plan, p) {
   const fromPlan = plan.verification?.contracts || []
   need(
     Array.isArray(fromPlan) &&
-      fromPlan.every((x) => x.requirement && plan.requirements.some((q) => q.id === x.requirement)),
+      fromPlan.every(
+        (x) =>
+          (x.requirements || [x.requirement]).length &&
+          (x.requirements || [x.requirement]).every((id) => plan.requirements.some((q) => q.id === id)),
+      ),
     'Map global contracts to requirements',
   )
   const list = [
-    ...fromPlan.filter((x) => p.requirements.includes(x.requirement)),
+    ...fromPlan.filter((x) =>
+      (x.requirements || [x.requirement]).some((id) => p.requirements.includes(id)),
+    ),
     ...(p.verification?.contracts || []),
     ...embedded(p.markdown),
   ]
@@ -62,6 +68,27 @@ export function contracts(plan, p) {
       'Use unique contract IDs and titles in each phase',
     )
     ids.add(x.id)
+    for (const k of [
+      'subjects',
+      'contexts',
+      'expectedEffects',
+      'forbiddenEffects',
+      'entryPoints',
+      'identityResolvers',
+      'requirements',
+    ])
+      need(
+        x[k] == null || (Array.isArray(x[k]) && x[k].every((s) => typeof s === 'string' && s.trim())),
+        'Invalid ' + k,
+      )
+    if (x.requirements)
+      need(
+        x.requirements.length &&
+          x.requirements.some((id) => p.requirements.includes(id)) &&
+          x.requirements.every((id) => plan.requirements.some((q) => q.id === id)),
+        'Unrelated requirements',
+      )
+    if (x.examples) need(Array.isArray(x.examples), 'Use an examples array')
     need(
       !x.requirement || p.requirements.includes(x.requirement),
       'Contract refers to unrelated requirement',
@@ -96,6 +123,17 @@ export function contractPrompt(spec, body) {
           .map((x) =>
             [
               '### ' + x.id + ' ' + x.title + ' [' + (x.priority || 'high') + ']',
+              ...[
+                'subjects',
+                'contexts',
+                'expectedEffects',
+                'forbiddenEffects',
+                'entryPoints',
+                'identityResolvers',
+                'examples',
+              ]
+                .filter((k) => x[k]?.length)
+                .map((k) => k + ' ' + JSON.stringify(x[k])),
               ...x.invariants.map((s) => '- ' + s),
               'Targets: ' + x.targets.join(', '),
               ...(x.scenarios || []).map((s) => '- ' + (typeof s === 'string' ? s : JSON.stringify(s))),

@@ -1,3 +1,12 @@
+# 2.8.0
+
+- Verify source copies and restore proven omissions within a discovery run. Combine inventory collection and explicit plan approval.
+- Merge public discovery facts, reuse checked context in briefs and extend scope with incremental instructions.
+- Track transport and decisions separately. Recover incomplete sections, preserve valid draft findings and emit unchanged proof references.
+- Inspect alternate effects, callback boundaries, identity fields, assertion gaps and test integrity. Support isolated Python case matrices and gap verification.
+- Distinguish external traceback variations from project failures. Link task attempts, including cancellations, and finalize host telemetry on subsequent access.
+- Keep all 16 tools, explicit identifiers, original deliveries, Markdown plans and official default routing.
+
 # 2.7.0
 
 - Resolve unambiguous thread context and current delivery references. Retain explicit request IDs, JSON views and cursor support.

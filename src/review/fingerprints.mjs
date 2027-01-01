@@ -95,6 +95,7 @@ export function dependencyIndex(g, index, after) {
       dependencies: fingerprint([
         deps.filter((k) => !roots.includes(k) && !isTest(fileOf(k))).map(mark),
         candidates.map(mark),
+        (item.dependencies || []).map(mark),
         ordered(uncertain.map((x) => [x.from, x.call, x.kind, uniq(x.candidates)])),
         config.filter((f) => !isTest(f)).map((f) => [f, after[f]]),
       ]),
@@ -144,6 +145,7 @@ export function dependencyIndex(g, index, after) {
       e.outside.length ||
       cases.some((x) => x.status !== 'passed') ||
       e.coverage.uncovered.some((f) => files.includes(f)) ||
+      policy?.reuseVerifiedFindings === false ||
       policy?.incremental === false
     )
       reasons.push('REVERIFY')

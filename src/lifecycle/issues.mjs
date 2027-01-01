@@ -16,6 +16,12 @@ export function issueHistory(events, host) {
     }
     item.count += count
     item.last = time
+    item.impact =
+      category === 'baseline'
+        ? 'Explicit acknowledgement required'
+        : category === 'project'
+          ? 'Review and regression evidence required'
+          : 'Check execution and evidence completeness'
     item.status = category === 'baseline' ? 'REPRODUCED' : 'OBSERVED'
     if (detail) item.detail = scrub(detail)
     if (evidence) item.evidence.push(evidence)
@@ -62,7 +68,8 @@ export function issueHistory(events, host) {
     } else if (e.kind === 'decision') {
       if (e.decision === 'reject') add('project', 'REPAIR_REQUIRED', undefined, e.note)
       if (e.decision === 'accept') resolved(e, (x) => x.code === 'REPAIR_REQUIRED')
-    } else if (['check_error', 'interrupted', 'degraded', 'retry', 'recovery_required'].includes(e.kind))
+    } else if (e.kind === 'cancelled') add('execution', 'CANCELLED')
+    else if (['check_error', 'interrupted', 'degraded', 'retry', 'recovery_required'].includes(e.kind))
       add(
         e.kind === 'check_error' ? 'runner' : 'execution',
         e.category || e.kind.toUpperCase(),

@@ -1,6 +1,8 @@
 import { preflight } from './verification/command.mjs'
 import { actions, outcome, removable } from './lifecycle/states.mjs'
-import { prepare as prepareCopy, verifySource } from './workspace/prepare.mjs'
+import { readFacts, confirmedFacts } from './planning/facts.mjs'
+import { inventoryBrief } from './planning/compiler.mjs'
+import { prepare as prepareCopy, verifySource, reconcile } from './workspace/prepare.mjs'
 import { legacy } from './legacy.js'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -25,8 +27,10 @@ import { baselineRefs, attemptRefs, enrich, evidenceView } from './evidence.mjs'
 import { canonical, runnerKey } from './review/canonical.mjs'
 import { resolveRequest, reference, consumes } from './host/context.mjs'
 import { present } from './presentation/render.mjs'
+import { deliver, received } from './review/receipts.mjs'
 import { mergeDraft, partialReview } from './review/drafts.mjs'
 import { approve, correction } from './review/decision.mjs'
+import { gapPlan } from './verification/cases.mjs'
 import { replay, probe, acceptance } from './verification/replay.mjs'
 import { measurement, report as generateReport, exportReport } from './review/report.mjs'
 import { inspect } from './review/inspect.mjs'
@@ -87,6 +91,7 @@ export class Engine extends Events {
   status(r: Obj) {
     return {
       runId: r.id,
+      taskId: r.taskId || r.id,
       mode: r.mode,
       revision: r.rev,
       model: r.model,
@@ -146,9 +151,8 @@ export class Engine extends Events {
     return total < 4 && this.phases(r).filter((q) => q !== p && held(q)).length < r.maxParallel
   }
   async begin(a: Obj) {
-    const copy = prepareCopy(a, fs.realpathSync(this.store.root))
-    const workspace = copy?.workspace || fs.realpathSync(a.workspace)
-    const roots = [workspace, ...(a.workspaces || []).map((v: string) => fs.realpathSync(v))]
+    need(!a.taskId || valid(a.taskId), 'Invalid taskId')
+    need(!a.startDiscovery || a.discovery !== 'skip', 'Cannot start skipped discovery')
     const root = fs.realpathSync(this.store.root)
     const legacyData = a.legacyRunDir ? legacy(a.legacyRunDir, this.ctx.thread) : undefined
     const sdkHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
@@ -160,7 +164,7 @@ export class Engine extends Events {
         if (e.code !== 'ENOENT') throw Error('SDK profile not readable: ' + e.code)
       }
     }
-    for (const w of roots)
+    for (const w of [a.workspace, ...(a.workspaces || [])].map((v: string) => fs.realpathSync(v)))
       need(
         fs.statSync(w).isDirectory() && !within(w, root) && !within(root, w),
         'Use a workspace separate from history',
@@ -174,10 +178,15 @@ export class Engine extends Events {
       Number.isInteger(maxParallel) && maxParallel > 0 && maxParallel <= 4,
       'maxParallel must be 1..4',
     )
-    const discover = a.discovery === 'required' || (complex && a.discovery !== 'skip')
+    const discover =
+      a.startDiscovery || a.discovery === 'required' || (complex && a.discovery !== 'skip')
     if (complex && !discover) need(a.knownFacts?.trim(), 'Supply verified facts to skip discovery')
+    const copy = prepareCopy(a, root)
+    const workspace = copy?.workspace || fs.realpathSync(a.workspace)
+    const roots = [workspace, ...(a.workspaces || []).map((v: string) => fs.realpathSync(v))]
     const r: Obj = {
       id,
+      taskId: a.taskId || id,
       dir,
       workspace,
       roots,
@@ -231,12 +240,14 @@ export class Engine extends Events {
     this.emit(r, undefined, 'created', {}, false)
     return {
       ...this.status(r),
-      version: '2.7.0',
+      version: '2.8.0',
       fresh: true,
+      taskId: r.taskId,
       prepared: copy
         ? {
             workspace,
             files: Object.keys(copy.files).length,
+            missingDependencies: copy.missing,
             bytes: copy.size,
             excluded: copy.excludedPaths.length,
             artifact: r.copyId,
@@ -338,6 +349,7 @@ export class Engine extends Events {
       extra,
       spec.after.map((id: string) => successor(r, r.phases[id]).handoff).filter(Boolean),
     )
+    delete r.cancelledAt
     const original = p.state
     delete p.pausedFrom
     p.message = null
@@ -676,7 +688,12 @@ export class Engine extends Events {
               r,
               p,
               spec,
-              { evidenceId: p.evidence, contract: prior.contract, verification: prior.verification },
+              {
+                evidenceId: p.evidence,
+                contract: prior.contract,
+                gap: prior.gap,
+                verification: prior.verification,
+              },
               true,
             )
             repeated.push({
@@ -692,6 +709,10 @@ export class Engine extends Events {
           }
           if (p.state !== 'VERIFYING' || p.dispatch !== dispatch) return { state: p.state }
         }
+      }
+      if (repeated.length) {
+        const m = (r.reviewMetrics ??= {})
+        m.verificationReplays = (m.verificationReplays || 0) + repeated.length
       }
       if (repeated.length && repeated.every((x) => x.ok)) {
         const archived = this.store.load(r.id, p.reviewId)
@@ -877,7 +898,7 @@ export class Engine extends Events {
     try {
       verified = approve(this.store, r, p, a)
     } catch (err) {
-      if (a.decision === 'accept' && (a.delivery || a.verified || a.draft))
+      if ((a.decision === 'accept' || a.defects) && (a.delivery || a.verified || a.draft))
         return partialReview(this.store, r, p, a, err)
       throw err
     }
@@ -912,6 +933,7 @@ export class Engine extends Events {
     } else throw Error('Unknown decision')
     // Never inherit a finding on a defect target. Unchanged findings already
     // included by approve carry their original version, including across transfers.
+    p.failedUnits = (a.defects || []).map((x: Obj) => x.unitId).filter(Boolean)
     p.unitReviews = verified
     delete p.reviewDraft
     this.emit(
@@ -956,6 +978,11 @@ export class Engine extends Events {
       }
       p.state = a.action === 'pause' ? 'PAUSED' : 'CANCELLED'
       if (!this.phases(r).some((q) => q.state === 'API_ERROR')) r.degraded = false
+      if (
+        a.action === 'cancel' &&
+        this.phases(r).every((x) => ['ACCEPTED', 'SUPERSEDED', 'CANCELLED'].includes(x.state))
+      )
+        r.cancelledAt = Date.now()
       this.emit(r, p, p.state.toLowerCase(), {}, false)
       this.wake.emit(r.id)
       return { state: p.state }
@@ -1014,12 +1041,17 @@ export class Engine extends Events {
     if (e.reviewId) e.review = this.store.load(r.id, e.reviewId)
   }
   read(r: Obj, a: Obj) {
-    if (a.kind === 'delivery') {
+    if (a.kind === 'facts') {
+      need(r.discovery?.reviewId, 'Complete discovery first')
+      return readFacts(this.store.load(r.id, r.discovery.reviewId), a)
+    }
+    if (a.kind === 'delivery' || a.kind === 'resume_delivery') {
       need(a.delivery, 'Specify delivery')
       const seq = Number(a.delivery.slice(1))
       const e = this.store.getEvents(r.id, false, seq - 1, '', '', 1)[0]
       need(e?.seq === seq, 'Missing delivery')
-      if (e.deliveryId) Object.assign(e, this.store.load(r.id, e.deliveryId))
+      if (a.kind === 'resume_delivery') e.delivery = a.delivery
+      if (a.kind === 'delivery' && e.deliveryId) Object.assign(e, this.store.load(r.id, e.deliveryId))
       return { events: [e] }
     }
     let p = this.phases(r).find((p) => p.id === a.phaseId)
@@ -1141,6 +1173,25 @@ export class Engine extends Events {
     this.emit(r, undefined, 'finished', { note: a.note }, false)
     maintain(this)
     save(join(r.dir, 'metrics.json'), this.metrics(r))
+    try {
+      const counters = await usage(this, r, { detail: 'full', scope: 'task' })
+      save(join(r.dir, 'task-usage.json'), counters)
+      const tools = counters.publicTools
+      if (tools?.possibleTruncations) {
+        const issues = (r.hostIssues ??= [])
+        issues.push({
+          type: 'POSSIBLE_TRUNCATION',
+          tool: 'host',
+          count: tools.possibleTruncations,
+          detail:
+            'Observed output truncation markers in containing turns. Verify receipt of required sections.',
+          first: r.created,
+          last: r.closed,
+        })
+      }
+    } catch {
+      save(join(r.dir, 'task-usage.json'), { taskId: r.taskId || r.id, measurementStatus: 'INCOMPLETE' })
+    }
     const changed = generateReport(this, r, a.language || r.reporting?.language, a.report?.include)
     let exported
     if (!a.exportPath && typeof r.reporting?.exportDirectory === 'string')
@@ -1175,6 +1226,7 @@ export class Engine extends Events {
         'changes.json',
         'change-history.json',
         'usage.json',
+        'task-usage.json',
         'metrics.json',
         'manifest.json',
       ],
@@ -1192,7 +1244,10 @@ export class Engine extends Events {
     const original = a
     const identity = fingerprint([name, canonical(original)])
     const key =
-      a.requestId || (typeof a.delivery === 'string' && consumes(name, a) && 'auto-' + identity)
+      a.requestId ||
+      ((typeof a.delivery === 'string' || a.discoveryReview?.delivery) &&
+        consumes(name, a) &&
+        'auto-' + identity)
     const replay = key && this.store.receipt(key, identity)
     if (replay) return present(replay, { ...a, name, view: a.view || this.runs.get(replay.runId)?.view })
     const resolved = resolveRequest(this, name, a)
@@ -1216,11 +1271,43 @@ export class Engine extends Events {
       if (out.events && (name === 'wait' || name !== 'read' || a.kind === 'delivery'))
         reference(this, run, out.events)
       if ((a.view || run.view) === 'full' && out.events) for (const e of out.events) this.expand(run, e)
+      const target = this.phases(run).find((x: Obj) => x.id === a.phaseId)
+      if (target && out.state !== 'REVIEW_INCOMPLETE') received(target, a)
+      for (const event of out.events || []) {
+        const phase = this.phases(run).find((x: Obj) => x.id === event.phase)
+        if (
+          name !== 'read' &&
+          phase &&
+          event.reviewId &&
+          event.reviewId === phase.reviewId &&
+          event.units
+        )
+          deliver(
+            run,
+            phase,
+            event,
+            { workspaceFingerprint: this.store.load(run.id, event.evidenceId).fingerprint },
+            (a.view || run.view) === 'agent' &&
+              run.delivery?.mode !== 'full' &&
+              run.delivery?.incrementalEvidence !== false,
+          )
+      }
       out = present(out, {
         ...a,
         name,
-        view: a.view || (name === 'read' && a.kind !== 'delivery' ? 'structured' : run.view),
+        view:
+          a.view ||
+          (name === 'read' && !['delivery', 'resume_delivery'].includes(a.kind)
+            ? 'structured'
+            : run.view),
       })
+      const rm = (run.reviewMetrics ??= {})
+      for (const [k, add] of Object.entries({
+        partialDecisionRetries: a.draft,
+        deliveryRecoveryCalls: a.kind === 'resume_delivery',
+        probeReuses: out?.reused,
+      }))
+        if (add) rm[k] = (rm[k] || 0) + 1
       const calls = (run.toolMetrics ??= {})
       const value = (calls[name] ??= { count: 0, chars: 0, inputChars: 0 })
       value.count++
@@ -1234,7 +1321,7 @@ export class Engine extends Events {
   }
   async collectResult(name: string, a: Obj, signal?: AbortSignal, identity?: string) {
     const out = await this.call(name, a, signal, identity)
-    const r = this.runs.get(a.runId)
+    const r = this.runs.get(a.runId || out.runId)
     if (
       !r ||
       r.mode !== 'completion' ||
@@ -1245,13 +1332,25 @@ export class Engine extends Events {
     const dispatched = out.dispatched?.some((item: Obj) => item.dispatchId)
     const take =
       dispatched ||
-      (['discover', 'decide', 'respond', 'control', 'review'].includes(name) &&
+      (['begin', 'discover', 'decide', 'respond', 'control', 'review'].includes(name) &&
         (out.dispatchId || out.state === 'VERIFYING' || (name === 'respond' && a.action === 'answer')))
     if (!take || this.waiting.has(r.id)) return out
     const batch = await this.wait(r, {}, signal, true)
     const errors = out.dispatched?.filter((x: Obj) => x.error)
     return {
       ...batch,
+      ...(name === 'begin'
+        ? {
+            version: out.version,
+            mode: r.mode,
+            model: r.model,
+            provider: r.provider,
+            collectOnDispatch: out.collectOnDispatch,
+            workspace: r.workspace,
+            prepared: out.prepared,
+            taskId: r.taskId,
+          }
+        : {}),
       warnings: out.warnings,
       runId: r.id,
       revision: r.rev,
@@ -1266,6 +1365,7 @@ export class Engine extends Events {
         thread: this.ctx.thread,
         runs: [...this.runs.values()].map((r) => ({
           id: r.id,
+          taskId: r.taskId || r.id,
           state: this.status(r).state,
           created: r.created,
         })),
@@ -1321,11 +1421,24 @@ export class Engine extends Events {
           : name === 'begin'
             ? await this.begin(a)
             : await this.mutate(r!, name, a)
+      if (name === 'begin' && a.startDiscovery) {
+        const started = this.runs.get(out.runId)!
+        try {
+          Object.assign(
+            out,
+            await this.mutate(started, 'discover', { markdown: inventoryBrief + '\n' + started.goal }),
+          )
+        } catch (error: any) {
+          out.discoveryError = error.message
+        }
+      }
       if (name === 'begin' && a.issues) {
         const started = this.runs.get(out.runId)!
         recordIssues(started, a.issues)
         this.store.save(started)
       }
+      if (r && name === 'control' && a.action === 'reconcile_preparation' && !a.delivery)
+        a.delivery = target?.deliveryRef
       if (r && a.delivery && consumes(name, a) && out.state !== 'REVIEW_INCOMPLETE') {
         this.store.db
           .prepare('UPDATE events SET ack=1 WHERE run=? AND seq=? AND delivered IS NOT NULL')
@@ -1378,6 +1491,7 @@ export class Engine extends Events {
     return { dispatched }
   }
   async supersede(r: Obj, a: Obj) {
+    if (a.inherit) a.note ??= a.remainingWork?.join('\n')
     const old = Object.hasOwn(r.phases, a.phaseId) ? r.phases[a.phaseId] : null
     need(
       r.complex &&
@@ -1399,6 +1513,30 @@ export class Engine extends Events {
         evidence.fingerprint === fingerprint(await this.scan(old, prior)),
       'Resolve original scope violations and drift before transfer',
     )
+    if (a.inherit) {
+      need(
+        a.remainingWork?.length && a.additionalTargets?.length && !a.phase,
+        'Specify additionalTargets and remainingWork',
+      )
+      const review = this.store.load(r.id, old.reviewId)
+      const keep = (a.preserve || []).map((id: string) => {
+        const u = review.units.find((x: Obj) => x.id === id)
+        need(u, 'Unknown unit')
+        return u.title
+      })
+      a.phase = {
+        id: prior.id + '_next',
+        writes: a.additionalTargets,
+        markdown:
+          prior.markdown +
+          '\n\n## Scope extension\nAdditional targets ' +
+          a.additionalTargets.join(', ') +
+          '\nRemaining work\n' +
+          a.remainingWork.join('\n') +
+          '\nPreserve ' +
+          keep.join(', '),
+      }
+    }
     const next = a.phase
     need(
       next &&
@@ -1437,6 +1575,7 @@ export class Engine extends Events {
       ...phaseState(combined),
       origin: old.origin || old.id,
       inheritedFrom: old.id,
+      transmission: old.transmission,
       unitReviews: a.reviews
         ? approve(this.store, r, old, {
             reviews: a.reviews,
@@ -1489,6 +1628,29 @@ export class Engine extends Events {
           ),
           'Dispatch requires a committed plan',
         )
+      if (a.discoveryReview) {
+        const d = r.discovery
+        need(
+          a.action === 'submit' &&
+            d?.state === 'REVIEW' &&
+            a.phaseId === 'DISCOVERY' &&
+            d.evidence === a.evidenceId,
+          'Use a current discovery delivery with submit',
+        )
+        const review = this.store.load(r.id, d.reviewId)
+        need(review.facts && a.plan, 'Provide a plan with current discovery facts')
+        const sharedFacts = confirmedFacts(review, a.discoveryReview)
+        const plan = planFor({ ...r, sharedFacts }, a.plan)
+        preflight(plan)
+        await this.decide(r, d, {
+          decision: 'accept',
+          delivery: a.delivery,
+          evidenceId: d.evidence,
+          note: a.discoveryReview.finding,
+          manualEvidence: a.discoveryReview.resolution || a.discoveryReview.finding,
+        })
+        r.sharedFacts = sharedFacts
+      }
       const result = this.plan(r, a)
       if (!a.dispatch) return result
       return { ...(await this.chain(r, a.dispatch)), warnings: result.warnings }
@@ -1508,8 +1670,45 @@ export class Engine extends Events {
     if (!p) throw Error('Unknown phase')
     if (a.dispatchId != null) need(a.dispatchId === p.dispatch, 'Stale dispatch')
     if (name === 'respond') return this.respond(r, p, a)
+    if (name === 'control' && a.action === 'reconcile_preparation') {
+      need(
+        r.copyId && p === r.discovery && !r.rev && !live(p) && p.reviewId,
+        'Require completed discovery in a prepared copy before planning',
+      )
+      const copy = this.store.load(r.id, r.copyId)
+      const restored = reconcile(copy)
+      const review = this.store.load(r.id, p.reviewId)
+      const snapshot = this.store.load(r.id, review.snapshotId)
+      const affected = [
+        ...new Set([...restored, ...Object.keys(copy.files).filter((f) => !Object.hasOwn(snapshot, f))]),
+      ]
+      need(
+        affected.length || this.store.load(r.id, p.evidence).outside?.length,
+        'No preparation drift to reconcile',
+      )
+      recordIssues(r, [{ type: 'COPY_RECONCILED', tool: 'control', detail: affected.join(', ') }])
+      const fresh = {
+        ...phaseState(discovery),
+        stats: p.stats,
+        sid: p.sid,
+        priorFacts: p.reviewId,
+        affected,
+        lastModels: p.lastModels,
+      }
+      r.discovery = fresh
+      return this.mutate(r, 'discover', {
+        markdown:
+          'Read-only supplemental inventory. Revisit affected files and their consumers. Report corrected facts, unresolved risks and new references only. Files: ' +
+          affected.join(', '),
+      })
+    }
     if (name === 'control') return this.control(r, p, a)
     if (name === 'review') {
+      if (a.action === 'verify_gap') {
+        need(p.reviewId && p.evidence === a.evidenceId && p.state === 'REVIEW', 'Use a current review')
+        a = gapPlan(this.store.load(r.id, p.reviewId), a)
+        if (a.state) return a
+      }
       if (a.action === 'probe') {
         need(
           !this.phases(r).some((x) => live(x) && conflict(this.spec(r, x), this.spec(r, p))),

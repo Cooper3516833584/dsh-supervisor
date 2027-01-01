@@ -5,8 +5,8 @@ import { createHash } from 'node:crypto'
 import { need } from './dsh/util.mjs'
 const sha = (b) => createHash('sha256').update(b).digest('hex')
 const MiB = 1024 ** 2
-export const secret =
-  /(?:^|\/)(?:\.env(?:\.|$)|\.npmrc|\.pypirc|\.netrc|id_rsa|id_ed25519|.*(?:credentials?|secrets?|tokens?|password|private[-_]?key).*|.*\.(?:pem|key|pfx|p12|jks|kdbx))$/i
+import {policy,sensitiveText} from './workspace/policy.mjs'
+export const secret={test:file=>!policy(file).read}
 export function scrub(s) {
   return String(s ?? '').replace(
     /(?:sk-[\w.-]{10,}|(?:bearer|basic)\s+[\w./+=-]+|(?:api[_-]?key|password|token|secret|authorization)\s*["']?\s*[:=]\s*["']?[^\s"']+|:\/\/[^/@\s]+:[^/@\s]+@)/gi,
@@ -59,7 +59,7 @@ export function capture(store, r, spec, manifest) {
       !spec.writes.some(
         (w) => w === '**' || file === w || (w.endsWith('/**') && file.startsWith(w.slice(0, -2))),
       ) ||
-      secret.test(file) ||
+      !policy(file).snapshot ||
       !/^\d+:[a-f0-9]{64}$/.test(mark)
     )
       continue
@@ -75,7 +75,7 @@ export function capture(store, r, spec, manifest) {
           sha(b) !== hash ||
           b.includes(0) ||
           !Buffer.from(b.toString()).equals(b) ||
-          /-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[\w.-]{16,}/.test(b.toString())
+          sensitiveText(b.toString())
         )
           continue
         if ((r.snapshotBytes || 0) + b.length > limit || b.length > available) continue

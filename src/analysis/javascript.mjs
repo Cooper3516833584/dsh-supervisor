@@ -94,6 +94,13 @@ export function js(file, text) {
     if (/^(?:(?:Optional)?CallExpression|NewExpression)$/.test(n.type)) {
       const fn = name(n.callee) || '?'
       emit('Call', fn)
+      if (
+        n.type === 'NewExpression' ||
+        /(?:^|\.)(?:on|register|listen|subscribe|schedule|attach|addEventListener|then|finally|setTimeout|setInterval)/i.test(
+          fn,
+        )
+      )
+        for (const arg of n.arguments || []) if (name(arg)) emit('Callback', name(arg), fn, arg)
       if (/^(?:it|test|describe)\.(?:skip|todo|only)$|^(?:xit|xdescribe|xtest)$/.test(fn))
         emit('Bypass', fn)
       if (/^(?:assert(?:\..+)?|expect|fail)$/.test(fn)) emit('Assert', fn)
@@ -112,6 +119,14 @@ export function js(file, text) {
       emit('Write', name(n.left || n.id || n.argument), [
         ...new Set(text.slice((n.right || n.init || n).start, n.end).match(/[A-Za-z_$][\w$]*/g) || []),
       ])
+    if (
+      /^(Optional)?MemberExpression$/.test(n.type) &&
+      typeof (n.property.name || n.property.value) === 'string'
+    )
+      emit('Field', n.property.name || n.property.value)
+    if (n.type === 'ArrayExpression' && ['ForOfStatement', 'MemberExpression'].includes(parent?.type))
+      for (const x of n.elements)
+        if (x?.type === 'StringLiteral') emit('FieldAlternative', x.value, n.loc.start.line, x)
     if (n.type === 'Identifier') emit('Read', n.name)
     for (const v of Object.values(n)) walk(v, n, scope)
   }

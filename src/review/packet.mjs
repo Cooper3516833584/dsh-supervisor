@@ -36,6 +36,7 @@ export function packet(review, index, r) {
       const x = evidence[id]
       return (
         full ||
+        u.behavior?.gaps.some((x) => x.source === id) ||
         (u.contract && u.level >= 3 && linked.has(x.file + ':' + x.line)) ||
         (pivots.has(x.file + ':' + x.line) &&
           /permission|enabled|allow|deny|fallback|mock|assert|skip|except|authoriz|admin|group_id|user_id|policy|tenant|scope/i.test(
@@ -52,6 +53,8 @@ export function packet(review, index, r) {
     for (const id of focus) proof[id] = evidence[id]
     const row = {
       id: u.id,
+      coverage: u.behavior?.status,
+      gaps: u.behavior?.gaps?.length ? u.behavior.gaps : undefined,
       title: u.title,
       invariant: u.invariant,
       retained: u.retained,

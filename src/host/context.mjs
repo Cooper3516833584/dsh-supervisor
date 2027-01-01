@@ -9,6 +9,17 @@ export function resolveRequest(engine, name, input) {
   if (name === 'begin') {
     a.view ??= a.requestId ? 'structured' : 'agent'
   } else if (!['status', 'storage', 'compare'].includes(name)) {
+    if (name === 'plan' && a.discoveryReview) {
+      need(!a.delivery || a.delivery === a.discoveryReview.delivery, 'Conflicting discovery')
+      a.delivery = a.discoveryReview.delivery
+    }
+    if (name === 'plan' && a.inherit) {
+      need(!a.phaseId || a.phaseId === a.inherit, 'Conflicting predecessor')
+      a.phaseId = a.inherit
+    }
+    if (name === 'control' && a.action === 'reconcile_preparation') a.phaseId ??= 'DISCOVERY'
+    if (name === 'usage' && a.taskId && !a.runId)
+      a.runId = [...engine.runs.values()].find((r) => r.taskId === a.taskId)?.id
     let ref
     if (typeof a.delivery === 'string') {
       need(/^D[1-9]\d*$/.test(a.delivery), 'Supply a D reference from this thread')
@@ -27,7 +38,7 @@ export function resolveRequest(engine, name, input) {
       a.phaseId = ref.phase
     }
     if (!a.runId) {
-      const active = [...engine.runs.values()].filter((r) => !r.closed)
+      const active = [...engine.runs.values()].filter((r) => !r.closed && !r.cancelledAt)
       if (active.length !== 1) return result(active.map((r) => ({ runId: r.id, created: r.created })))
       a.runId = active[0].id
     }
@@ -35,7 +46,7 @@ export function resolveRequest(engine, name, input) {
     need(r, 'Unknown run in this thread')
     if (ref) {
       const e = JSON.parse(ref.data)
-      if (name !== 'read' || a.kind !== 'delivery') {
+      if (name !== 'read' || !['delivery', 'resume_delivery'].includes(a.kind)) {
         const phase = engine.phases(r).find((p) => p.id === ref.phase)
         need(
           phase && e.dispatch === phase.dispatch && (!e.evidenceId || e.evidenceId === phase.evidence),
@@ -96,7 +107,7 @@ export function resolveRequest(engine, name, input) {
         a.defects = a.defects.map((d) => ({
           ...d,
           unitId: d.unitId || d.unit,
-          fix: d.fix || d.expected,
+          fix: d.fix || 'Investigate the root cause before implementing the expected behavior.',
         }))
       a.note ??=
         a.defects?.map((x) => x.actual).join('\n') ||
@@ -139,7 +150,7 @@ export function consumes(name, a) {
     (name === 'review' &&
       ['recheck', 'integration', 'baseline', 'compare', undefined].includes(a.action)) ||
     (name === 'respond' && ['answer', 'reply'].includes(a.action)) ||
-    (name === 'control' && ['resume', 'cancel'].includes(a.action)) ||
-    (name === 'plan' && a.action === 'supersede')
+    (name === 'control' && ['resume', 'cancel', 'reconcile_preparation'].includes(a.action)) ||
+    (name === 'plan' && (a.action === 'supersede' || (!!a.discoveryReview && a.action === 'submit')))
   )
 }

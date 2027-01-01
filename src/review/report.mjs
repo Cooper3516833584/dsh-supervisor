@@ -10,8 +10,11 @@ import { within } from '../checks.mjs'
 export async function measurement(engine, r, args = {}) {
   const options = { ...args, detail: 'full', scope: args.scope || 'turn' }
   const result = await usage(engine, r, options)
+  if (options.scope === 'task' && result.measurementStatus === 'FINAL')
+    save(path.join(r.dir, 'task-usage.json'), result)
   if (r.closed && result.measurementStatus === 'FINAL' && options.scope === 'turn') {
     save(path.join(r.dir, 'usage.json'), result)
+    if (r.taskId) await measurement(engine, r, { detail: 'full', scope: 'task' })
     r.finalMeasurement = true
     engine.store.save(r)
   }
@@ -67,6 +70,8 @@ export function report(engine, r, lang = 'en', include) {
             'ANALYSIS_UNAVAILABLE ' +
             scrub([body.analysisError, ...(body.analysisGaps || [])].filter(Boolean).join(' ')),
         )
+      const gaps = new Map((body.units || []).flatMap((u) => (u.gaps || []).map((g) => [g.id, g])))
+      if (gaps.size) checks.push(label + 'Behavior candidates ' + [...gaps.keys()].join(', '))
       if (body.manual) limits.push(label + tx('Manual verification required', '需要人工核实'))
       if (body.inventory?.unresolved?.length)
         issues.push(label + 'INVENTORY_MISMATCH ' + body.inventory.unresolved.length)
@@ -103,6 +108,15 @@ export function report(engine, r, lang = 'en', include) {
       }
       if (e.outside.length) issues.push(label + 'scope ' + e.outside.join(', '))
     } else if (kind === 'decision') {
+      for (const defect of event.defects || [])
+        repairs.push(
+          label +
+            scrub(
+              [defect.unitId, defect.actual, defect.expected, defect.regression]
+                .filter(Boolean)
+                .join(' · '),
+            ),
+        )
       checks.push(label + event.decision + ' ' + scrub(event.note))
       for (const group of event.reviews || [])
         checks.push(
@@ -191,8 +205,16 @@ export function report(engine, r, lang = 'en', include) {
   )
 
   const grouped = issueHistory(events, r.hostIssues)
+  for (const previous of engine.runs.values())
+    if (previous !== r && r.taskId && r.taskId === previous.taskId) {
+      const prior = engine.store.getEvents(previous.id, false, 0, '', '', -1)
+      for (const item of issueHistory(prior, previous.hostIssues))
+        grouped.push({ ...item, id: previous.id + '/' + item.id, run: previous.id })
+      if (previous.cancelledAt) issues.push('- ' + previous.id + ' CANCELLED')
+    }
   save(path.join(r.dir, 'issue-history.json'), {
     grouped,
+    taskId: r.taskId || r.id,
     events: issues.slice(1),
     host: r.hostIssues || [],
   })
@@ -201,7 +223,19 @@ export function report(engine, r, lang = 'en', include) {
     ...grouped.map(
       (x) =>
         '- ' +
-        [x.id, x.category, x.phase, x.code, x.target, x.status, '×' + x.count, x.detail, x.outcome]
+        [
+          x.id,
+          x.category,
+          x.phase,
+          x.code,
+          x.target,
+          x.status,
+          '×' + x.count,
+          x.detail,
+          x.impact,
+          x.evidence?.join(', '),
+          x.outcome,
+        ]
           .filter(Boolean)
           .join(' · '),
     ),

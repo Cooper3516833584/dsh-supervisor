@@ -1,3 +1,4 @@
+import { policy, sensitiveText } from '../workspace/policy.mjs'
 import { Worker } from 'node:worker_threads'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -15,9 +16,7 @@ export function verified(cwd, file, mark) {
   const raw = fs.readFileSync(src)
   need(sha(raw) === mark.split(':')[1], 'Workspace drift. Refresh evidence.')
   need(
-    !raw.includes(0) &&
-      Buffer.from(raw.toString()).equals(raw) &&
-      !/-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[\w.-]{16,}/.test(raw.toString()),
+    !raw.includes(0) && Buffer.from(raw.toString()).equals(raw) && !sensitiveText(raw.toString()),
     'Restricted source',
   )
   return raw
@@ -62,10 +61,9 @@ export async function buildIndex(store, r, spec, after, raw) {
     unavailable = []
   let size = 0
   for (const [file, mark] of Object.entries(after)) {
-    if (!/\.(?:pyi?|[cm]?[jt]sx?|mdx?|json|ya?ml)(?:\.example)?$/i.test(file) || secret.test(file))
-      continue
+    if (!policy(file).index) continue
     try {
-      const key = sha('2.7.0:' + file + ':' + mark),
+      const key = sha('2.8.0:' + file + ':' + mark),
         f = path.join(dir, key + '.gz')
       const n = fs.lstatSync(path.join(spec.cwd, file)).size
       if (

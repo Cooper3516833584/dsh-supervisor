@@ -171,7 +171,7 @@ export function prompt(r: Obj, spec: Obj, body: string, extra: string, handoffs:
       ? 'If the fix needs an extra file, identify the exact path and reason in the report. Do not edit it outside the approved scope.'
       : '',
     spec.id === 'DISCOVERY'
-      ? 'Use Markdown sections for Architecture, Entry Points, Current Behavior, Configuration, Permissions, State and Side Effects, Modification Targets, Existing Tests, Recommended Checks, Known Risks and Unknowns. Cite exact relative paths and symbols as path/to/file.py::Class.method or path/file.ts::function. Include relevant test selectors. Report unresolved blockers.'
+      ? 'Report only relevant facts grouped by behavior, entry points, interfaces, permissions, state, effects, targets, tests and unknowns. Omit empty sections and repeated claims. Use relative paths without Markdown links. Cite exact relative paths and symbols as path/to/file.py::Class.method or path/file.ts::function. Include relevant test selectors. Report unresolved blockers.'
       : 'Use supervisor_progress for significant milestones in long work. Keep each update short. Continue after posting. Do not repeat the brief or paste logs. Report all gaps, deviations and unresolved issues.',
     spec.id !== 'DISCOVERY' &&
     spec.checks.some(

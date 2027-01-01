@@ -1,5 +1,15 @@
 # Short verification actions
 
+Use dsh_review with action verify_gap, a current delivery, gap ID and optionally contract to bind a trusted probe. Without executable verification the result requests an assertion. A natural language expectation alone cannot pass. Use action probe directly for other checks.
+
+For Python use verification with kind callback_cases, configuration_matrix, state_transition or effect_assertion, entry module.function or module.Class.method and cases. Each case supports constructorArgs, setup for existing attributes, args, kwargs, expected, expectState and expectCalls. Sinks are patched on the instance or module during invocation. Constructors run before patching. Use only safe local fixtures. Block network and real dependencies through trusted fakes when applicable.
+
+```json
+{"action":"verify_gap","delivery":"D8","gap":"G123","verification":{"kind":"effect_assertion","entry":"service.Dispatcher.emit","cases":[{"setup":{"enabled":false},"args":["sample"],"expectCalls":{"sink.publish":0},"expectState":{"count":0}}]}}
+```
+
+Identical successful structured cases on unchanged current evidence can be reused. Set reuse false for nondeterministic checks. The disposable copy provides filesystem separation only. Use trusted custom probes for complex dependency injection.
+
 Pass delivery and optional contract to dsh_review. For Python action function_cases use verification {"target":"options.read_limit","cases":[{"args":[{}],"expected":8},{"args":[{"limit":0}],"expected":0}]}. Only run trusted code. An isolated copy does not sandbox execution. For pytest action selected_tests use verification {"ids":["T1"]} with current T references from one runner. Other actions include failed_cases with verification.failures, changed_tests for changed pytest modules, compare for original failure replay and integration for a full recheck. For a reusable probe set verification.reuse false when rerunning would be inappropriate. Replay never automatically accepts a phase.
 
 # Behavioral verification

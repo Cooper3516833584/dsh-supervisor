@@ -1,4 +1,6 @@
-import { assemble, inventory } from './review/units.mjs'
+import { testIntegrity } from './analysis/behavior.mjs'
+import { collectFacts } from './planning/facts.mjs'
+import { assemble } from './review/units.mjs'
 import { buildIndex } from './analysis/index.mjs'
 import { capture, content, indexExtras, scrub } from './cache.mjs'
 import { fingerprint, changes } from './checks.mjs'
@@ -61,6 +63,8 @@ export async function enrich(store, r, p, spec, e) {
     if (refs.after === null) add(f, { level: 3, reason: 'file deletion', line: 1, side: 'before' })
     if (raw.has(f))
       try {
+        for (const reason of testIntegrity(f, raw.get(f).a, raw.get(f).b))
+          add(f, { level: 3, reason, line: 1, side: raw.get(f).b ? 'after' : 'before' })
         const v = index.diffs[f]
         Object.assign(rec, {
           test: v.test,
@@ -119,6 +123,7 @@ export async function enrich(store, r, p, spec, e) {
     if (rec) rec.level = Math.max(rec.level, risk.level)
   }
   const review = {
+    workspaceFingerprint: fingerprint(after),
     files,
     risks,
     relations,
@@ -135,8 +140,21 @@ export async function enrich(store, r, p, spec, e) {
   }
   review.snapshotId = store.put(r, p, 'manifests', after)
   const packet = assemble(r, p, spec, e, review, index, after, raw)
-  if (p.id === 'DISCOVERY')
-    packet.inventory = inventory(store.load(r.id, p.report), index.entries, index)
+  if (p.id === 'DISCOVERY') {
+    const previous = p.priorFacts ? store.load(r.id, p.priorFacts).facts : undefined
+    const { facts, summary } = collectFacts(
+      store.publicUpdates(r.id, p.id, p.dispatch),
+      store.load(r.id, p.report),
+      index,
+      previous,
+      p.affected,
+      spec.cwd,
+    )
+    review.facts = facts
+    packet.inventory = summary
+    delete p.priorFacts
+    delete p.affected
+  }
   if (index.error || index.unavailable.some((f) => changedSet.has(f))) e.manual = true
   p.reviewId = e.reviewId = store.put(r, p, 'review', review)
   const metrics = (r.reviewMetrics ??= {})

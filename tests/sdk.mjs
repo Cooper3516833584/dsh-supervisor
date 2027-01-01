@@ -86,6 +86,7 @@ try {
     workspace,
     complexity: 'simple',
     discovery: 'required',
+    startDiscovery: live,
     notificationMode: 'auto',
   })
   runId = init.runId
@@ -99,24 +100,38 @@ try {
         ? ['deepseek-account', 'deepseek-official'].includes(init.provider)
         : init.provider === 'offline-probe',
   )
+  let discoveryReview
   {
-    const batch = await call('discover', {
-      markdown: live
-        ? 'Read format.js in this directory without writing anything. Report the export and current behavior, then stop.'
-        : 'Survey this read-only fixture. List files and stop immediately.',
-    })
+    const batch = live
+      ? init
+      : await call('discover', {
+          markdown: live
+            ? 'Read format.js in this directory without writing anything. Report the export and current behavior, then stop.'
+            : 'Survey this read-only fixture. List files and stop immediately.',
+        })
     assert.equal(batch.active, 0)
     assert.equal(batch.events[0]?.kind, 'review_ready')
     const inventory = await call('read', { kind: 'inventory' })
-    if (live) assert.match(inventory.text, /format/i)
-    else assert.equal(inventory.text, 'Fixture complete.')
-    await call('decide', {
-      phaseId: 'DISCOVERY',
-      decision: 'accept',
-      note: 'Verified inventory',
-      manualEvidence: 'Directory remained untouched',
-      evidenceId: batch.events[0].evidenceId,
-    })
+    if (live) {
+      const delivery = batch.events[0].delivery
+      const facts = await call('read', { kind: 'facts', delivery })
+      assert.match(JSON.stringify(facts), /format/i)
+      discoveryReview = {
+        delivery,
+        confirmed: [],
+        finding: 'The inventory identifies the isolated formatter module.',
+        resolution: 'The test fixture has a single known formatter export and no external integration.',
+      }
+      console.log('Combined discovery and planning facts', facts.length)
+    } else assert.equal(inventory.text, 'Fixture complete.')
+    if (!live)
+      await call('decide', {
+        phaseId: 'DISCOVERY',
+        decision: 'accept',
+        note: 'Verified inventory',
+        manualEvidence: 'Directory remained untouched',
+        evidenceId: batch.events[0].evidenceId,
+      })
   }
   const markdown = live
     ? 'Modify only format.js in the current directory. Read format.js. Call supervisor_progress once with milestone M1, completed "Read format.js", next "Implement and test". Keep the CommonJS export and make format(s) trim whitespace and uppercase strings, returning an empty string for non-strings. Verify format("  hi ") equals "HI" and format(null) equals "". Do not create files or use the network. Report actual checks, then stop.'
@@ -153,7 +168,7 @@ try {
       },
     ],
   }
-  let nextBatch = await call('plan', { plan, action: 'submit', dispatch: ['A'] })
+  let nextBatch = await call('plan', { plan, discoveryReview, action: 'submit', dispatch: ['A'] })
   let repaired = false
   let done = false,
     asked = false,

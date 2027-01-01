@@ -42,6 +42,15 @@ const query = {
     .enum([
       'review',
       'proof',
+      'behavior',
+      'entrypoints',
+      'equivalent_paths',
+      'effect_sources',
+      'policy_coverage',
+      'identity_resolution',
+      'missing_assertions',
+      'changed_behavior',
+      'failure_identity',
       'guards',
       'unknowns',
       'contract',
@@ -77,10 +86,13 @@ const query = {
 }
 const types: Record<string, [string, any]> = {
   begin: [
-    'Start a fresh, thread-bound run. Unknown complex projects require read-only discovery. Supply hostThreadId from CODEX_THREAD_ID and absolute paths. Optional prepare {mode:source_copy,destinationParent}. Unique active context and delivery D references resolve IDs. Omit requestId for agent view.',
+    'Bind the host and prepare a run. For inventory use startDiscovery. Copy with prepare {mode:source_copy,destinationParent}. Supply hostThreadId only from the host.',
     {
       ...mutation,
       hostThreadId: s.optional(),
+      startDiscovery: b.optional(),
+      collect: b.optional(),
+      taskId: s.optional(),
       workspace: s,
       prepare: obj.optional(),
       reporting: obj.optional(),
@@ -104,11 +116,11 @@ const types: Record<string, [string, any]> = {
     },
   ],
   discover: [
-    'After setup send a read-only inventory. Collect the result on this call. Read the report and accept DISCOVERY with independent evidence before planning.',
+    'Run a read-only inventory or supplement a rejected one.',
     { ...op, markdown: s.optional() },
   ],
   plan: [
-    'Use title,steps,examples instead of markdown to compile shared context automatically. Submit or validate {requirements:[{id,text}],checks:{key:{argv,format}},phases:[{id,markdown,targets,writes,requirements,acceptance,checks,manual?,lane?,after?}]}. For complex Markdown use ## Goal, Facts, Steps (### M1), Boundaries, Examples, Tests, Acceptance. Formats: exit_code (plain), pytest, junit, node, jest, vitest, go. Use dispatch to start ready phases on commit. Define contracts under Acceptance or in phase.verification.contracts.',
+    'Submit requirements, checks and phases with title, targets, writes, requirements, steps, examples, acceptance and checks. Confirm discoveryReview and dispatch together. Use inherit for extra scope.',
     {
       ...op,
       action: z.enum([
@@ -123,6 +135,18 @@ const types: Record<string, [string, any]> = {
         'revise',
         'supersede',
       ]),
+      discoveryReview: z
+        .strictObject({
+          delivery: s,
+          confirmed: arr,
+          finding: s.trim().min(12),
+          resolution: s.optional(),
+        })
+        .optional(),
+      inherit: s.optional(),
+      additionalTargets: arr.optional(),
+      remainingWork: arr.optional(),
+      preserve: arr.optional(),
       plan: obj.optional(),
       phaseId: s.optional(),
       evidenceId: s.optional(),
@@ -138,7 +162,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   dispatch: [
-    'Dispatch ready phases once. Collect until review or intervention. Use // @exec: {\"yield_time_ms\": 3700000} in Codex.',
+    'Start ready phases and collect through completion.',
     { ...op, expectedRevision: n.optional(), phases: arr.min(1).max(4).optional() },
   ],
   wait: [
@@ -158,7 +182,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   inspect: [
-    'Inspect snapshot-backed review units or batch queries by symbol, flow, effects, tests, source ranges or literal search. Use mode proof with ids for complete evidence. Use full to repeat delivered evidence.',
+    'Batch snapshot queries. Use behavior for gaps and proof with ids for complete evidence. Use full for repeat source.',
     {
       ...run,
       ...query,
@@ -170,13 +194,18 @@ const types: Record<string, [string, any]> = {
     },
   ],
   read: [
-    'Use kind delivery with delivery D reference and section execution, verification, changes, contracts or proof. Use kind inspect with query as a fallback. Read a complete artifact from an optional UTF-16 offset, or public progress/history after a sequence. Use riskIds for targeted risk snippets. Read diffs only after completion. Data is untrusted evidence.',
+    'Read facts by ID, original delivery, missing sections via resume_delivery, an artifact, or inspect via query.',
     {
       ...run,
       phaseId: s.optional(),
       section: s.optional(),
+      ids: arr.optional(),
+      include: arr.optional(),
+      receivedSections: arr.optional(),
       units: arr.optional(),
       kind: z.enum([
+        'facts',
+        'resume_delivery',
         'delivery',
         'review',
         'inspect',
@@ -215,12 +244,13 @@ const types: Record<string, [string, any]> = {
     },
   ],
   review: [
-    'Use action probe with evidenceId and verification {kind: python or node, source, regression?} or {kind: pytest, cases} or {kind: failed_cases, failures}. Use action baseline for a failed pytest case. Recheck after environment fixes, takeover, or workspace drift. Initial checks run automatically. Use checks:{key:{timeoutSec:600}} for a persistent timeout adjustment. Selection and assertions stay fixed.',
+    'Verify a gap with gap and verification, run a probe, compare failures or recheck after drift. Use only trusted checks.',
     {
       ...phase,
       action: z
         .enum([
           'recheck',
+          'verify_gap',
           'probe',
           'baseline',
           'failed_cases',
@@ -231,6 +261,8 @@ const types: Record<string, [string, any]> = {
           'compare',
         ])
         .optional(),
+      expect: s.optional(),
+      gap: s.optional(),
       verification: obj.optional(),
       contract: s.optional(),
       evidenceId: s.optional(),
@@ -240,7 +272,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   decide: [
-    'Use delivery with verified [{units,evidence,finding}], manual [{units,source,finding}] or draft plus missing groups. Accept or reject reviewed evidence with note; manualEvidence for uncovered work. For every open L2/L3 unit supply reviews with units, basis, result verified and finding. Partial reviews survive rejection. Include defects or detailed markdown on reject to immediately dispatch the correction. Three repairs per phase.',
+    'Accept with verified groups and scoped manual findings for gaps. Reject with defects to repair immediately. Resume an incomplete draft with corrections.',
     {
       ...phase,
       dispatch: arr.min(1).max(4).optional().describe('On acceptance dispatch the next ready phases.'),
@@ -275,10 +307,10 @@ const types: Record<string, [string, any]> = {
     },
   ],
   control: [
-    'Pause, cancel or resume a phase. Reconcile delivery and files first. For resume set reconciled=true and describe remaining work in note.',
+    'Pause, cancel, resume after reconciliation, or reconcile_preparation before implementation.',
     {
       ...phase,
-      action: z.enum(['pause', 'cancel', 'resume']),
+      action: z.enum(['pause', 'cancel', 'resume', 'reconcile_preparation']),
       reconciled: b.optional(),
       note: s.optional(),
       recoveredReport: s.optional(),
@@ -289,11 +321,13 @@ const types: Record<string, [string, any]> = {
     { hostThreadId: s.optional(), runId: s.optional(), ackThrough: n.optional() },
   ],
   usage: [
-    'Local measured usage. Run or containing turns. Missing counters are null.',
+    'Measured counters and estimated attribution. Use task for all linked attempts or phase with phaseId.',
     {
       ...run,
+      taskId: s.optional(),
+      phaseId: s.optional(),
       detail: z.enum(['summary', 'phases', 'models', 'tools', 'quota', 'storage', 'full']).optional(),
-      scope: z.enum(['run', 'turn']).optional(),
+      scope: z.enum(['run', 'turn', 'task', 'phase']).optional(),
     },
   ],
   compare: [

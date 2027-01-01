@@ -11,13 +11,18 @@ function renderEvent(e, opts) {
       'Unknown delivery unit',
     )
   const units = (e.units || []).filter((u) => !opts.units || opts.units.includes(u.id))
+  const shown = new Set()
   const used = new Set(units.flatMap((u) => u.focus || []))
   lines(
     'execution',
     e.progressCount ? 'Public progress records ' + e.progressCount : undefined,
     e.report,
     e.progress?.map((p) => (p.issue || p.milestone ? json(p) : p.text || json(p))).join('\n'),
-    e.inventory && json(e.inventory),
+    e.inventory && json({ ...e.inventory, planning: undefined }),
+    ...(e.inventory?.planning || []).map(
+      ([id, state, text, related]) =>
+        id + ' ' + state + ' ' + text + (related ? ' (updates ' + related.join(', ') + ')' : ''),
+    ),
     e.deliveryId && 'Original public record ' + e.deliveryId,
   )
   lines(
@@ -36,24 +41,63 @@ function renderEvent(e, opts) {
   lines('changes', ...(e.edits || []).map((row) => row.join(' ')))
   lines(
     'contracts',
+    e.reuse && 'Evidence available via dsh_read delivery or dsh_inspect proof. ' + json(e.reuse),
     e.inheritedUnits?.length ? 'Retained ' + e.inheritedUnits.join(' ') : null,
     ...units.map((u) =>
-      [
-        '### ' + u.id + ' · L' + u.level + ' · ' + u.title + ' · ' + u.status + ' · ' + u.disposition,
-        u.invariant?.join('\n'),
-        u.delta?.length ? 'Delta ' + u.delta.join(', ') : null,
-        u.retained?.length ? 'Unchanged ' + u.retained.join(', ') : null,
-        'Bundle ' + u.basis.join(' ') + (u.focus?.length ? ' · Source ' + u.focus.join(' ') : ''),
-        u.testEvidence ? 'Tests ' + u.testEvidence + ' (' + u.tests + ')' : null,
-        u.effects?.length ? 'Effects ' + u.effects.join(', ') : null,
-        u.signals?.join(', '),
-        u.warnings?.join('\n'),
-        u.hints && json(u.hints),
-        u.uncertain ? 'Unresolved calls ' + u.uncertain : null,
-        u.suggestion,
-      ]
-        .filter(Boolean)
-        .join('\n'),
+      u.prior
+        ? [
+            u.id +
+              ' L' +
+              u.level +
+              ' pending ' +
+              u.basis.join(' ') +
+              ' ' +
+              u.title +
+              (u.gapIds?.length ? ' · unresolved ' + u.gapIds.join(' ') : ''),
+          ].join('')
+        : [
+            '### ' +
+              u.id +
+              ' · L' +
+              u.level +
+              ' · ' +
+              u.title +
+              ' · ' +
+              u.status +
+              ' · ' +
+              u.disposition,
+            u.coverage &&
+              [u.coverage.testResult, u.coverage.behaviorCoverage, 'decision pending'].join(' · '),
+            ...(u.gaps || []).map((g) =>
+              shown.has(g.id)
+                ? g.id
+                : (shown.add(g.id),
+                  g.id +
+                    ' ' +
+                    g.kind +
+                    ' ' +
+                    g.site +
+                    ':' +
+                    g.line +
+                    ' ' +
+                    g.detail +
+                    ' ' +
+                    g.linked.join(' ')),
+            ),
+            u.invariant?.join('\n'),
+            u.delta?.length ? 'Delta ' + u.delta.join(', ') : null,
+            u.retained?.length ? 'Unchanged ' + u.retained.join(', ') : null,
+            'Bundle ' + u.basis.join(' ') + (u.focus?.length ? ' · Source ' + u.focus.join(' ') : ''),
+            u.testEvidence ? 'Tests ' + u.testEvidence + ' (' + u.tests + ')' : null,
+            u.effects?.length ? 'Effects ' + u.effects.join(', ') : null,
+            u.signals?.join(', '),
+            u.warnings?.join('\n'),
+            u.hints && json(u.hints),
+            u.uncertain ? 'Unresolved calls ' + u.uncertain : null,
+            u.suggestion,
+          ]
+            .filter(Boolean)
+            .join('\n'),
     ),
   )
   lines(
@@ -91,7 +135,7 @@ function renderEvent(e, opts) {
     e.next,
     e.error,
     ...names
-      .filter((k) => !opts.section || opts.section === k)
+      .filter((k) => (!opts.section || opts.section === k) && !opts.receivedSections?.includes(k))
       .map((k) => '## ' + k + '\n' + sections[k]),
     'End ' + ref,
   ]

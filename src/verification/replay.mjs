@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execute, fingerprint, within } from '../checks.mjs'
 import { content, safe, scrub } from '../cache.mjs'
 import { need } from '../dsh/util.mjs'
+import { policy } from '../workspace/policy.mjs'
+import { compileCases } from './cases.mjs'
 import { failureIdentity } from './identity.mjs'
 
 const hash = (b) => createHash('sha256').update(b).digest('hex')
@@ -40,10 +42,7 @@ async function copyTree(engine, r, spec, files, blobs, work) {
   for (const [file, mark] of Object.entries(files)) {
     const dest = path.resolve(work, file)
     need(within(work, dest) && /^\d+:[\da-f]{64}$/.test(mark), 'Unreconstructable file or link')
-    need(
-      !/(?:^|\/)(?:\.env(?:\..*)?|\.npmrc|id_rsa|id_ed25519|.*\.(?:pem|pfx|key|p12))$/i.test(file),
-      'Restricted baseline input',
-    )
+    need(policy(file).copy, 'Restricted baseline input')
     const key = mark.split(':')[1]
     let b
     if (Object.hasOwn(blobs, file)) b = Buffer.from(content(engine.store, r, blobs[file]))
@@ -52,6 +51,7 @@ async function copyTree(engine, r, spec, files, blobs, work) {
       need(safe(spec.cwd, src), 'Baseline input unavailable')
       b = await fs.promises.readFile(src)
     }
+    need(policy(file, b.toString()).copy, 'Restricted baseline input')
     need(hash(b) === key, 'Baseline content missing or changed')
     remaining -= b.length
     need(remaining > 0, 'Free disk reserve reached')
@@ -184,6 +184,19 @@ export async function replay(engine, r, p, spec, e, plan, force = false) {
                 : before.detail && x.detail && x.comparison.before.hash === x.comparison.current.hash
                   ? 'EXISTING_FAILURE'
                   : 'CHANGED_FAILURE'
+          const { before: prior, current } = x.comparison
+          if (
+            x.kind === 'EXISTING_FAILURE' &&
+            prior.diagnosticHash !== current.diagnosticHash &&
+            !(prior.specific && current.specific)
+          )
+            x.kind = 'UNKNOWN'
+          x.comparison.classification =
+            x.kind === 'EXISTING_FAILURE'
+              ? prior.diagnosticHash === current.diagnosticHash
+                ? 'EXACT'
+                : 'EXTERNAL_VARIATION'
+              : x.kind
           if (x.kind === 'EXISTING_FAILURE') {
             x.baselineId = 'BF' + fingerprint([res.key, x.id, x.fingerprint]).slice(0, 12)
             x.reproduced = true
@@ -240,7 +253,7 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
     p.state === (rerunning ? 'VERIFYING' : 'REVIEW') && a.evidenceId === p.evidence,
     'Use a completed current review',
   )
-  const v = structuredClone(a.verification)
+  const v = compileCases(structuredClone(a.verification))
   const e = engine.store.load(r.id, p.evidence)
   if (v) {
     delete v.checkKey
@@ -353,6 +366,31 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
     return files
   }
   const files = await check()
+  const identity = fingerprint([
+    a.contract,
+    a.gap,
+    v,
+    e.fingerprint,
+    process.version,
+    process.platform,
+    process.env.VIRTUAL_ENV,
+    process.env.PYTHONPATH,
+    process.env.PYTEST_ADDOPTS,
+    process.env.PATH,
+  ])
+  if (
+    !rerunning &&
+    v.reuse !== false &&
+    ['configuration_matrix', 'callback_cases', 'effect_assertion', 'state_transition'].includes(
+      v.label,
+    ) &&
+    a.verification?.kind === v.label
+  ) {
+    const previous = p.probes?.find(
+      (x) => x.ok && x.identity === identity && x.evidenceId === a.evidenceId,
+    )
+    if (previous) return { ...previous, reused: true }
+  }
   const runner = async (work, temp) => {
     const pytest = v.kind === 'pytest'
     if (pytest)
@@ -423,6 +461,8 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
       (!v.source || v.source === scrub(v.source)) &&
       v.reuse !== false
     ),
+    identity,
+    gap: a.gap,
     replayed: rerunning,
     id: 'P' + randomUUID(),
     probeHash: fingerprint([a.contract, v]),

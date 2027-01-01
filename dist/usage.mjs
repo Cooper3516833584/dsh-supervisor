@@ -69,6 +69,8 @@ export async function collect(thread, opts = {}) {
     turn,
     scope = 'run',
     markers = [],
+    windows,
+    phaseId,
     runId,
     sessions = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'),
   } = opts
@@ -121,6 +123,25 @@ export async function collect(thread, opts = {}) {
           turn: active,
           code,
           tools,
+          activity: /reconcile_preparation/.test(text)
+            ? 'PREPARATION_RECOVERY'
+            : /resume_delivery/.test(text)
+              ? 'RECOVERY'
+              : tools.includes('inspect')
+                ? 'SOURCE_INSPECTION'
+                : tools.includes('review')
+                  ? 'INDEPENDENT_VERIFICATION'
+                  : tools.includes('respond')
+                    ? 'EXECUTION_INTERVENTION'
+                    : tools.includes('decide') && /reject/.test(text)
+                      ? 'REPAIR_PLANNING'
+                      : tools.includes('finish')
+                        ? 'FINAL_REVIEW'
+                        : tools.includes('dispatch')
+                          ? 'DISPATCH'
+                          : tools.includes('begin')
+                            ? 'WORKSPACE_PREPARATION'
+                            : undefined,
           shell: /\b(?:exec_command|write_stdin)\b/.test(code ? text : p.name),
           input: text?.length || 0,
           phase: markers.findLast((x) => x.time <= t)?.phase || 'preparation',
@@ -162,6 +183,7 @@ export async function collect(thread, opts = {}) {
       if (!id) continue
       const v = turns.get(id) || { start: t }
       if (x.type === 'turn_context') {
+        active = id
         if (p.cwd) v.workspaceHash = createHash('sha256').update(path.resolve(p.cwd)).digest('hex')
         v.effort = p.effort ?? p.reasoning_effort ?? v.effort
         v.model = p.model ?? v.model
@@ -191,6 +213,7 @@ export async function collect(thread, opts = {}) {
     rows.push({
       t,
       id,
+      phaseId: marker?.id,
       guardian: !!guardian,
       model: p.model || turns.get(id)?.model || 'unknown',
       phase: t < start ? 'preparation' : t > end ? 'reporting' : marker?.phase || 'preparation',
@@ -199,17 +222,27 @@ export async function collect(thread, opts = {}) {
   }
   const selected = turn
     ? [turn]
-    : [...turns].filter(([, v]) => v.start <= end && (v.end ?? Infinity) >= start).map(([id]) => id)
+    : [...turns]
+        .filter(([, v]) =>
+          (windows || [{ start, end }]).some((w) => v.start <= w.end && (v.end ?? Infinity) >= w.start),
+        )
+        .map(([id]) => id)
   const complete =
     selected.length > 0 && selected.every((id) => turns.get(id)?.end && !turns.get(id).aborted)
-  const full = scope === 'turn' || turn
-  const included = rows.filter((x) => (full ? selected.includes(x.id) : x.t >= start && x.t <= end))
+  const full = ['turn', 'task'].includes(scope) || turn
+  const included = rows.filter((x) =>
+    full ? selected.includes(x.id) : x.t >= start && x.t <= end && (!phaseId || x.phaseId === phaseId),
+  )
   const main = included.filter((x) => !x.guardian),
     guardian = included.filter((x) => x.guardian)
   const lo = full ? Math.min(...selected.map((id) => turns.get(id)?.start ?? Infinity)) : start
   const hi = full ? Math.max(...selected.map((id) => turns.get(id)?.end ?? Date.now())) : end
   const obs = [...observations.values()].filter((x) =>
-    full ? selected.includes(x.turn) : x.t >= start && x.t <= end,
+    full
+      ? selected.includes(x.turn)
+      : x.t >= start &&
+        x.t <= end &&
+        (!phaseId || markers.findLast((m) => m.time <= x.t)?.id === phaseId),
   )
   const counts = (arr) => ({
     roundTrips: arr.length,
@@ -219,6 +252,37 @@ export async function collect(thread, opts = {}) {
     possibleErrors: arr.filter((x) => x.error).length,
     possibleTruncations: arr.filter((x) => x.truncated).length,
   })
+  const labels = {
+    preparation: 'HOST_SETUP',
+    inventoryReview: 'DISCOVERY_REVIEW',
+    planning: 'PLANNING',
+    execution: 'DISPATCH',
+    repair: 'REPAIR_PLANNING',
+    review: 'IMPLEMENTATION_REVIEW',
+    integration: 'FINAL_REVIEW',
+    reporting: 'FINAL_RESPONSE',
+    finish: 'REPORTING',
+    discovery: 'DISCOVERY',
+    recovery: 'RECOVERY',
+  }
+  for (const x of obs)
+    x.stage =
+      x.shell && x.tools.length ? 'UNATTRIBUTED' : x.activity || labels[x.phase] || 'UNATTRIBUTED'
+  let last = -Infinity
+  for (const x of main) {
+    const calls = obs.filter((c) => c.turn === x.id && c.t > last && c.t <= x.t)
+    const tags = [...new Set(calls.map((c) => c.stage))]
+    x.stage = tags.length > 1 ? 'UNATTRIBUTED' : tags[0] || labels[x.phase] || 'UNATTRIBUTED'
+    last = x.t
+  }
+  const stageEstimates = by(main, 'stage')
+  for (const [stage, counters] of Object.entries(stageEstimates)) {
+    const samples = main.filter((x) => x.stage === stage)
+    const calls = obs.filter((x) => x.stage === stage)
+    Object.assign(counters, counts(calls), {
+      observedSpanMs: samples.length > 1 ? samples.at(-1).t - samples[0].t : null,
+    })
+  }
   const publicTools = runId
     ? {
         scope: full ? 'containing turns' : 'run time window',
@@ -226,6 +290,7 @@ export async function collect(thread, opts = {}) {
         codeMode: counts(obs.filter((x) => x.code)),
         dshReferences: counts(obs.filter((x) => x.tools.length)),
         shell: counts(obs.filter((x) => x.shell)),
+        reviewShell: obs.filter((x) => x.shell && ['review', 'integration'].includes(x.phase)).length,
         mixed: counts(obs.filter((x) => x.shell && x.tools.length)),
         byPhase: Object.fromEntries(
           [...new Set(obs.map((x) => x.phase))].map((p) => [
@@ -258,6 +323,8 @@ export async function collect(thread, opts = {}) {
   return {
     workspaceHash: selected.length === 1 ? turns.get(selected[0])?.workspaceHash : undefined,
     available: !!main.length,
+    stageEstimates,
+    turnIds: selected,
     publicTools,
     hostVisibleCharacters: visibleResults.size
       ? [...visibleResults.values()].reduce((x, y) => x + y, 0)
@@ -266,6 +333,7 @@ export async function collect(thread, opts = {}) {
     complete,
     invalid,
     turns: selected.length,
+    aborted: selected.some((id) => turns.get(id)?.aborted),
     start: Number.isFinite(lo) ? lo : null,
     end: complete ? hi : null,
     efforts: [...new Set(selected.map((id) => turns.get(id)?.effort || 'unknown'))],
@@ -292,49 +360,73 @@ export async function collect(thread, opts = {}) {
   }
 }
 export async function usage(engine, r, a) {
-  const markers = engine.store.db
-    .prepare(
-      "SELECT time,phase,kind,json_extract(data,'$.action') AS action FROM events WHERE run=? AND kind IN ('created','starting','review_ready','check_error','decision','planned','finished') ORDER BY seq",
+  const task = a.scope === 'task'
+  if (a.taskId && a.taskId !== (r.taskId || r.id)) throw Error('Conflicting task identity')
+  if (a.scope === 'phase' && !engine.phases(r).some((x) => x.id === a.phaseId))
+    throw Error('Specify a known phaseId')
+  const runs = task
+    ? [...engine.runs.values()].filter((x) => (x.taskId || x.id) === (r.taskId || r.id))
+    : [r]
+  const windows = runs.map((x) => ({ start: x.created, end: x.closed || x.cancelledAt || Date.now() }))
+  const start = Math.min(...windows.map((w) => w.start)),
+    end = Math.max(...windows.map((w) => w.end))
+  const closed = runs.every((x) => x.closed || x.cancelledAt) ? end : undefined
+  const markers = runs
+    .flatMap((run) =>
+      engine.store.db
+        .prepare(
+          "SELECT time,phase,kind,json_extract(data,'$.action') AS action FROM events WHERE run=? AND kind IN ('created','starting','review_ready','check_error','decision','planned','finished','cancelled','interrupted','recovery_required','probe') ORDER BY seq",
+        )
+        .all(run.id),
     )
-    .all(r.id)
+    .sort((a, b) => a.time - b.time)
     .map((x) => ({
+      id: x.phase,
       time: x.time,
-      phase:
-        x.kind === 'finished'
-          ? 'finish'
-          : x.kind === 'starting'
-            ? x.phase === 'DISCOVERY'
-              ? 'discovery'
-              : x.action === 'repair'
-                ? 'repair'
-                : 'execution'
-            : x.kind === 'review_ready' && x.phase === 'DISCOVERY'
-              ? 'inventoryReview'
-              : x.kind === 'review_ready' || x.kind === 'check_error'
-                ? 'review'
-                : x.kind === 'decision' && x.phase !== 'DISCOVERY'
-                  ? 'integration'
-                  : 'planning',
+      phase: ['interrupted', 'cancelled', 'recovery_required'].includes(x.kind)
+        ? 'recovery'
+        : x.kind === 'probe'
+          ? 'review'
+          : x.kind === 'finished'
+            ? 'finish'
+            : x.kind === 'starting'
+              ? x.phase === 'DISCOVERY'
+                ? 'discovery'
+                : x.action === 'repair'
+                  ? 'repair'
+                  : 'execution'
+              : x.kind === 'review_ready' && x.phase === 'DISCOVERY'
+                ? 'inventoryReview'
+                : x.kind === 'review_ready' || x.kind === 'check_error'
+                  ? 'review'
+                  : x.kind === 'decision' && x.phase !== 'DISCOVERY'
+                    ? 'integration'
+                    : 'planning',
     }))
   let host
   try {
     host = await collect(engine.ctx.thread, {
       runId: r.id,
-      start: r.created,
-      end: r.closed || Date.now(),
+      start,
+      end,
+      windows,
+      phaseId: a.scope === 'phase' ? a.phaseId : undefined,
       scope: a.scope,
       markers,
     })
   } catch {
     host = { available: false, reason: 'Local host metadata not readable' }
   }
-  const phases = engine
-    .phases(r)
-    .map((p) => ({ id: p.id, ...p.stats, repairs: p.repairs, takeover: !!p.takeover }))
+  const phases = runs.flatMap((run) =>
+    engine
+      .phases(run)
+      .filter((p) => a.scope !== 'phase' || p.id === a.phaseId)
+      .map((p) => ({ runId: run.id, id: p.id, ...p.stats, repairs: p.repairs, takeover: !!p.takeover })),
+  )
   const samples = phases.flatMap((x) => (x.tokens ? [x.tokens] : []))
   const dsh = {
-    model: r.model,
-    provider: r.provider,
+    model: runs.every((x) => x.model === r.model) ? r.model : 'mixed',
+    provider: runs.every((x) => x.provider === r.provider) ? r.provider : 'mixed',
     messages: phases.reduce((n, x) => n + x.models, 0),
     samples: samples.reduce((n, x) => n + x.samples, 0),
     ...Object.fromEntries(
@@ -356,62 +448,109 @@ export async function usage(engine, r, a) {
     }, 0)
   let bytes = null
   try {
-    bytes = archiveBytes(r.dir)
+    bytes = runs.reduce((n, x) => n + archiveBytes(x.dir), 0)
   } catch {}
+  function totals(xs) {
+    const merged = {}
+    for (const x of xs)
+      for (const [k, v] of Object.entries(x || {})) {
+        if (typeof v === 'number') merged[k] = (merged[k] || 0) + v
+        else if (v && typeof v === 'object' && !Array.isArray(v)) merged[k] = totals([merged[k], v])
+      }
+    return merged
+  }
+  const total = (k) => runs.reduce((n, x) => n + (x.reviewMetrics?.[k] || 0), 0)
   const summary = {
+    attributionMethod:
+      'Estimated from public operation timestamps. Tool character counts are separate. Mixed operations may be unattributed.',
+    taskId: r.taskId || r.id,
     runId: r.id,
-    closed: r.closed,
+    closed,
+    attempts: runs.map((x) => ({
+      id: x.id,
+      start: x.created,
+      end: x.closed || x.cancelledAt,
+      cancelled: !!x.cancelledAt,
+    })),
+    stageEstimates: host.stageEstimates,
+    diagnostics: {
+      preparationRecoveryTokens: host.stageEstimates?.PREPARATION_RECOVERY?.effective ?? null,
+      redundantDiscoveryCount: Math.max(
+        0,
+        markers.filter((x) => x.id === 'DISCOVERY' && x.phase === 'discovery').length - 1,
+      ),
+      unchangedProofCount: total('proofReferences'),
+      repeatedEvidenceBytes: total('repeatedEvidenceBytes'),
+      reusedFindingCount: total('unitsInherited'),
+      reopenedBehaviorCount: total('unitsReopened'),
+      unreviewedDeliveredCount: runs
+        .flatMap((x) => engine.phases(x))
+        .flatMap((x) => Object.values(x.transmission?.proof || {}))
+        .filter((x) => x.state === 'sent').length,
+      verificationReplayCount: total('verificationReplays'),
+      redundantVerificationCount: total('probeReuses'),
+      partialDecisionRetries: total('partialDecisionRetries'),
+      deliveryRecoveryCalls: total('deliveryRecoveryCalls'),
+      hostTruncationCount: host.publicTools?.possibleTruncations ?? null,
+      shellInspectionCalls: host.publicTools?.byPhase?.review?.roundTrips
+        ? host.publicTools.reviewShell
+        : null,
+    },
+
     workspaceHash: createHash('sha256').update(r.workspace).digest('hex'),
     scope: a.scope || 'run',
-    measurementStatus: !r.closed
+    measurementStatus: !closed
       ? 'RUNNING'
-      : !host.available || host.invalid
+      : !host.available || host.invalid || host.main?.effective == null || host.aborted
         ? 'INCOMPLETE'
-        : a.scope === 'turn' && host.complete
+        : ['task', 'turn'].includes(a.scope) && host.complete
           ? 'FINAL'
           : 'PROVISIONAL',
-    provisional: !r.closed || !host.complete || a.scope !== 'turn' || !host.available || !!host.invalid,
+    provisional:
+      !closed ||
+      !host.complete ||
+      !['task', 'turn'].includes(a.scope) ||
+      !host.available ||
+      !!host.invalid,
     host: host.main,
     runWindow: host.runWindow,
     turnTotal: host.turnTotal,
     beforeBegin: host.beforeBegin,
     afterFinish: host.afterFinish,
-    hostEffectiveTokens: host.runWindow?.main?.effective ?? null,
+    hostEffectiveTokens: host.main?.effective ?? null,
     publicTools: host.publicTools,
     hostVisibleCharacters: host.hostVisibleCharacters ?? null,
     visibleToolResults: host.visibleToolResults ?? 0,
     archiveBytes: bytes,
     hostRetryDelayMs: null,
     hostReviewMs: null,
-    mcpResponseBytes: Object.values(r.toolMetrics || {}).reduce(
-      (n, v) => n + (v.mcpResponseBytes || 0),
-      0,
-    ),
+    mcpResponseBytes: runs
+      .flatMap((x) => Object.values(x.toolMetrics || {}))
+      .reduce((n, v) => n + (v.mcpResponseBytes || 0), 0),
     review: {
-      ...r.reviewMetrics,
+      ...(task ? totals(runs.map((x) => x.reviewMetrics)) : r.reviewMetrics),
       probeCalls: phases.reduce((n, p) => n + (p.probeCalls || 0), 0),
       repairs: phases.reduce((n, p) => n + (p.repairs || 0), 0),
     },
-    attribution:
-      a.scope === 'turn'
-        ? 'Whole turns may include other runs. Use the run window for per-run estimates.'
-        : undefined,
+    attribution: ['turn', 'task'].includes(a.scope)
+      ? 'Whole turns may include other runs. Use the run window for per-run estimates.'
+      : undefined,
     guardian: host.guardian,
     combined: host.combined,
     available: host.available,
     dsh,
-    durationMs: (r.closed || Date.now()) - r.created,
+    durationMs: a.scope === 'phase' ? null : end - start,
   }
   const tools = {
     events: engine.store.metrics(r.id),
-    calls: r.toolMetrics,
-    waits: r.waits,
-    collections: r.collections,
+    calls: task ? totals(runs.map((x) => x.toolMetrics)) : r.toolMetrics,
+    waits: task ? totals(runs.map((x) => x.waits)) : r.waits,
+    collections: task ? totals(runs.map((x) => x.collections)) : r.collections,
   }
   const detail = {
     phases: {
       phases,
-      hostEstimate: host.runWindow?.phaseEstimate || host.phaseEstimate,
+      hostEstimate: task ? host.phaseEstimate : host.runWindow?.phaseEstimate || host.phaseEstimate,
       guardianEstimate: host.guardianPhaseEstimate,
     },
     models: host.models,

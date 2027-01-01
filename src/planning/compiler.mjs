@@ -18,7 +18,7 @@ export function compile(plan, p, r) {
   )
   const ctx = plan.context || {}
   const facts = (p.facts || []).map((id) => {
-    const v = ctx.facts?.find((x) => x.id === id)
+    const v = [...(r.sharedFacts || []), ...(ctx.facts || [])].find((x) => x.id === id)
     need(v && v.text?.trim(), 'Unknown verified fact ' + id)
     return v.text
   })
@@ -35,6 +35,7 @@ export function compile(plan, p, r) {
   p.markdown = [
     '## Goal',
     p.title,
+    'Workspace ' + r.workspace,
     r.goal,
     list(req, 'requirements'),
     '## Facts',
@@ -44,6 +45,7 @@ export function compile(plan, p, r) {
     ),
     '## Steps',
     ...steps,
+    'Check alternate entry points, callbacks and failures. Preserve unrelated behavior. Add negative tests for forbidden effects where relevant.',
     '## Boundaries',
     list(
       [

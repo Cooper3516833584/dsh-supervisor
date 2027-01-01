@@ -1,6 +1,5 @@
 import { need } from '../dsh/util.mjs'
-export function approve(store, r, p, a) {
-  const v = store.load(r.id, p.reviewId)
+export function approve(store, r, p, a, v = store.load(r.id, p.reviewId)) {
   need(v.units, 'Recheck legacy evidence first')
   const selected = {},
     legacy = new Map()
@@ -18,14 +17,21 @@ export function approve(store, r, p, a) {
         unit &&
           m.finding?.trim().length >= 12 &&
           (unit.refs.includes(m.source) ||
-            [...unit.roots, ...unit.relations.flatMap((x) => [x.from, x.to])].some(
+            [
+              ...unit.roots,
+              ...(unit.behavior?.dependencies || []),
+              ...unit.relations.flatMap((x) => [x.from, x.to]),
+            ].some(
               (root) =>
                 m.source === root ||
                 m.source === root.split('::')[0] ||
                 m.source.startsWith(root.split('::')[0] + ':'),
             ) ||
-            (p.ledger?.[m.source]?.version === p.reviewId &&
-              unit.roots.some((root) => root.split('::')[0] === p.ledger[m.source].file))),
+            (p.reviewId &&
+              p.ledger?.[m.source]?.version === p.reviewId &&
+              [...unit.roots, ...(unit.behavior?.dependencies || [])].some(
+                (root) => root.split('::')[0] === p.ledger[m.source].file,
+              ))),
         'Manual finding must identify a related source for ' + id,
       )
     }
@@ -43,17 +49,21 @@ export function approve(store, r, p, a) {
     need(related.length === ids.size, 'Unknown review unit')
     const supports = (u, id) =>
       u.refs.includes(id) ||
-      (p.ledger?.[id]?.version === p.reviewId &&
+      (p.reviewId &&
+        p.ledger?.[id]?.version === p.reviewId &&
         p.ledger[id].file &&
-        [...u.roots, ...u.relations.flatMap((x) => [x.from, x.to])].some(
-          (root) => root.split('::')[0] === p.ledger[id].file,
-        )) ||
+        [
+          ...u.roots,
+          ...(u.behavior?.dependencies || []),
+          ...u.relations.flatMap((x) => [x.from, x.to]),
+        ].some((root) => root.split('::')[0] === p.ledger[id].file)) ||
       probes.some((x) => x.id === id && (!x.contract || x.contract === u.contract))
     need(
       group.basis.every((id) => related.some((x) => supports(x, id))),
       'Unknown or stale evidence reference',
     )
     for (const unit of related) {
+      if (a.onlyUnit && unit.id !== a.onlyUnit) continue
       need(
         !selected[unit.id] && group.basis.some((id) => supports(unit, id)),
         'Include evidence for each unit exactly once',
@@ -62,6 +72,14 @@ export function approve(store, r, p, a) {
       const targeted = group.basis.some((id) =>
         probes.some((x) => x.id === id && x.contract && x.contract === unit.contract),
       )
+      if (unit.behavior?.gaps?.length)
+        need(
+          scoped ||
+            unit.behavior.gaps.every((g) =>
+              probes.some((x) => x.gap === g.id && group.basis.includes(x.id)),
+            ),
+          'Resolve behavior gaps with scoped manual evidence or targeted gap probes',
+        )
       if (unit.level >= 3) {
         const linked = group.basis.filter((id) => supports(unit, id))
         const hasProbe =
@@ -72,6 +90,7 @@ export function approve(store, r, p, a) {
         const hasSource = linked.some(
           (id) =>
             id.startsWith('E') &&
+            p.reviewId &&
             p.ledger?.[id]?.version === p.reviewId &&
             (!id.startsWith('EV') || unit.refs.some((x) => x.startsWith('E') && !x.startsWith('EV'))),
         )
@@ -89,6 +108,8 @@ export function approve(store, r, p, a) {
         )
       }
       selected[unit.id] = {
+        verdict: 'verified',
+        verifiedAt: Date.now(),
         hash: unit.hash,
         targetedProbe: targeted,
         dynamicVerified: !!(unit.dynamic && (targeted || scoped)),
@@ -111,6 +132,7 @@ export function approve(store, r, p, a) {
       u.risks.every((id) => legacy.has(id)) &&
       u.level < 3 &&
       !u.contract &&
+      !u.behavior?.gaps?.length &&
       !selected[u.id]
     )
       selected[u.id] = {

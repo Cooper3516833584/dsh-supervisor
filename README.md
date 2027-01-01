@@ -1,16 +1,24 @@
-# DSH Supervisor 2.7
+# DSH Supervisor 2.8
 
 A local stdio MCP server and English agent skill. Delegate discovery and implementation to DeepSeek Harness (DSH), supervise public milestones, then independently review each completed phase. The default route is official deepseek-flash. Use a current Node 24 installation (minimum 22.13) and an installed DSH with its SDK profile.
 
 ## Short workflow
 
-Start with dsh_begin and the absolute workspace, goal and complexity. Keep the returned runId. In a unique active context dsh_discover can take an empty object. Use the delivery reference printed with the report, for example D6, to inspect and decide. The current phase, evidence and revision are resolved within the bound thread. Ambiguous targets require explicit selection. A successful consuming action acknowledges only its own delivery. Reads and incomplete reviews leave it pending.
+Start with dsh_begin and the absolute workspace, goal and complexity. Keep the returned runId and taskId. Set startDiscovery true for combined preparation and discovery. Submit an explicit discoveryReview with the structured plan. In a unique active context dsh_discover can take an empty object. Use the delivery reference printed with the report, for example D6, to inspect and decide. The current phase, evidence and revision are resolved within the bound thread. Ambiguous targets require explicit selection. A successful consuming action acknowledges only its own delivery. Reads and incomplete reviews leave it pending.
 
 Use dsh_plan with action submit and dispatch. A phase accepts detailed Markdown or a structured design compiled with shared facts. Read [planning](skills/dsh-supervisor/references/planning.md) for an example. Collect the result on the dispatch call. Answer questions and resolve issues when they arise. Inspect missing evidence, submit grouped findings and attach corrections to the rejection. Failed checks never automatically grant acceptance. See [review](skills/dsh-supervisor/references/review.md).
 
 A fresh short-form run defaults to view agent. Use view structured for existing JSON clients. A begin with an explicit requestId defaults to structured for compatibility. View full on a delivery includes the complete archived public record and review. To recover from host truncation use dsh_read with kind delivery, delivery, view agent and section. The plugin imposes no character, token, line or query quota on evidence delivery. Runner timeouts, concurrency, local storage and analysis safeguards remain independent.
 
 Use prepare with mode source_copy or specified_copy and an absolute destinationParent to create a verified working copy when requested. The manifest includes selected file hashes and exclusions. The original selected set is checked again before closing. Automatic exports use reporting.exportDirectory and a unique Markdown file outside all workspaces and history. Set verification.recordTestProgress false to disable the optional pytest journal. Use dsh_usage with scope turn after the host turn ends. Public Code Mode characters are overlapping activity measurements, separate from token counters. No benchmark-specific thresholds or savings promises are used.
+
+## New in 2.8
+
+- Copy checks use separate source and credential rules, hashes and a local import preflight. The scanner is heuristic. Review sensitive material and use explicit paths for mixed workspaces. A partial selection reports omitted local dependencies without expanding the authorization. Recovery can restore missing, provably identical files before planning.
+- Discovery extracts planning facts from public updates and the final response. Use [planning](skills/dsh-supervisor/references/planning.md) to reference them without repeating the inventory.
+- Unchanged evidence travels by reference in the live agent view. Every pending decision stays visible. Recover missing semantic sections with [inspection](skills/dsh-supervisor/references/inspection.md). Full public records remain available.
+- [Behavior review](skills/dsh-supervisor/references/verification.md) traces candidate effects, alternate entry points, callback registration and inconsistent field access in Python and JS/TS. Static matches are leads. Dynamic registration, external dependencies and business semantics can require independent checks. Explicitly address each flagged unit using scoped manual findings or passing gap probes.
+- [Task measurement](skills/dsh-supervisor/references/reporting.md) links attempts by taskId within the bound thread. A containing turn can include other work. Phase attribution is estimated. Missing counters remain unknown. No scheduled task or background watcher is installed.
 
 ## Use
 

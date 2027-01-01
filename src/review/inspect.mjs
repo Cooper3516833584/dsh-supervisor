@@ -80,7 +80,68 @@ export async function inspect(engine, r, p, a) {
         )
       if (q.contract) need(units.length, 'Unknown contract')
       let value
-      if (mode === 'proof') {
+      if (mode === 'failure_identity')
+        value = review.diagnostics
+          .flatMap((x) => x.cases)
+          .filter((x) => !q.ids || q.ids.includes(x.failureId))
+          .map(({ id, kind, comparison }) => ({ id, kind, comparison }))
+      else if (
+        [
+          'behavior',
+          'entrypoints',
+          'equivalent_paths',
+          'effect_sources',
+          'policy_coverage',
+          'identity_resolution',
+          'missing_assertions',
+          'changed_behavior',
+        ].includes(mode)
+      ) {
+        value = units.map((u) => {
+          const b = structuredClone(u.behavior || {})
+          const verified =
+            u.inherited ||
+            p.revalidated?.[u.id] === p.evidence ||
+            (p.state === 'ACCEPTED' && p.unitReviews?.[u.id]?.reviewId === p.reviewId)
+          if (b.status)
+            Object.assign(b.status, {
+              sourceReview: verified ? 'REVIEWED' : 'PENDING',
+              verdict: verified
+                ? 'VERIFIED'
+                : p.failedUnits?.includes(u.id) && p.state === 'NEEDS_FIX'
+                  ? 'FAILED'
+                  : b.gaps?.length
+                    ? 'UNCERTAIN'
+                    : 'PENDING',
+            })
+          const rows = (b.paths || []).filter(
+            (x) => !q.symbol || x.entry.includes(q.symbol) || x.effect.includes(q.symbol),
+          )
+          const detail =
+            mode === 'identity_resolution'
+              ? b.identities
+              : mode === 'missing_assertions'
+                ? b.gaps?.filter((g) => g.kind.includes('ASSERTION'))
+                : mode === 'entrypoints'
+                  ? [...new Set(rows.map((x) => x.entry))]
+                  : mode === 'equivalent_paths'
+                    ? rows.filter((x) => x.alternate)
+                    : mode === 'effect_sources'
+                      ? rows
+                      : mode === 'changed_behavior'
+                        ? { delta: u.reasons, paths: rows.filter((x) => !x.alternate) }
+                        : mode === 'policy_coverage'
+                          ? rows.map(({ entry, effect, guard, negative, assertion }) => ({
+                              entry,
+                              effect,
+                              guard,
+                              negative,
+                              assertion,
+                            }))
+                          : { ...b, paths: rows }
+          return { unit: u.id, detail }
+        })
+      } else if (mode === 'proof') {
         need(Array.isArray(q.ids) && q.ids.length, 'Supply evidence IDs')
         const visit = (id) => {
           if (!Object.hasOwn(review.evidence, id)) {
