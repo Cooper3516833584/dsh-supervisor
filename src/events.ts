@@ -30,6 +30,12 @@ export class Events {
       this.runs.set(r.id, r)
       for (const p of this.phases(r))
         if (live(p)) {
+          for (const a of p.stats?.attempts || [])
+            if (!a.endedAt) {
+              a.status = 'INTERRUPTED'
+              a.endedAt = null
+              a.durationMs = null
+            }
           p.state = 'RECOVERY_REQUIRED'
           this.emit(r, p, 'recovery_required', {
             message: 'Interrupted operation. Reconcile workspace and previous delivery before resuming.',
@@ -271,6 +277,7 @@ export class Events {
       return
     }
     if (type === 'request') {
+      slot.waitingUser ??= Date.now()
       if (slot.tempAt) slot.questionAt ??= Date.now()
       const q = dsh.questions.get(value)
       p.state = 'QUESTION'
@@ -285,6 +292,10 @@ export class Events {
       if (!dsh.questions.size) {
         if (slot.tempAt && slot.questionAt) slot.tempAt += Date.now() - slot.questionAt
         delete slot.questionAt
+        if (slot.waitingUser) {
+          slot.userMs = (slot.userMs || 0) + Date.now() - slot.waitingUser
+          delete slot.waitingUser
+        }
         p.state = 'RUNNING'
       }
       this.emit(r, p, type, { key: value }, type === 'cancelled')
@@ -451,7 +462,28 @@ export class Events {
     this.emit(r, p, 'interrupted', { state: p.state, error: p.failure, received: !!slot.enqueued })
     void this.release(slot)
   }
+  endExecution(slot: Obj, status: string) {
+    if (slot.timed || !slot.p.startedAt) return
+    slot.timed = true
+    const p = slot.p,
+      endedAt = Date.now()
+    const userMs = (slot.userMs || 0) + (slot.waitingUser ? endedAt - slot.waitingUser : 0)
+    const durationMs = endedAt - p.startedAt
+    p.stats.executionMs = (p.stats.executionMs || 0) + Math.max(0, durationMs - userMs)
+    p.stats.userWaitMs = (p.stats.userWaitMs || 0) + userMs
+    ;(p.stats.executions ??= []).push({
+      operation: 'execution',
+      startedAt: p.startedAt,
+      endedAt,
+      durationMs,
+      userMs,
+      status,
+      dispatch: p.dispatch,
+    })
+    this.store.save(slot.r)
+  }
   async release(slot: Obj, reuse = false) {
+    this.endExecution(slot, slot.p.state)
     if (this.slots.get(slot.p.sid) === slot) this.slots.delete(slot.p.sid)
     await (reuse ? this.pool.release(slot.dsh) : slot.dsh.close()).catch(() => {})
   }

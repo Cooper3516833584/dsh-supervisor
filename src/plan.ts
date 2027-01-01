@@ -1,3 +1,4 @@
+import { compile } from './planning/compiler.mjs'
 import { normalizeBaseline } from './verification/replay.mjs'
 import { contracts, contractPrompt } from './review/contracts.mjs'
 import { valid, type Obj } from './storage.js'
@@ -68,6 +69,7 @@ export function planFor(r: Obj, input: Obj) {
           ),
         'Declare risks with file, reason, optional line and level 2 or 3',
       )
+    compile(plan, p, r)
     brief(p.markdown, r.complex)
     need(
       p.acceptance?.length && p.acceptance.every((v: string) => v.trim()),
@@ -178,7 +180,7 @@ export function prompt(r: Obj, spec: Obj, body: string, extra: string, handoffs:
     !spec.selfChecks?.length
       ? 'The supervisor runs pytest after handoff. Inspect changes and assertions yourself. Do not run pytest in the sandbox. Mark the suite as pending independent verification.'
       : '',
-    'If a sandbox check hits a pytest temporary-directory permission error, stop the check and report the blocker immediately. Never change ACLs, request elevation, disable fixtures or probe alternate runners. Limit other environment diagnosis to two attempts or 60 seconds. Report unresolved issues honestly.',
+    'If a sandbox check hits a pytest temporary-directory permission error, stop the check and report the blocker immediately. Never change ACLs, request elevation, disable fixtures or probe alternate runners. Avoid repeated environment diagnosis. Report unresolved issues honestly.',
   ]
     .filter(Boolean)
     .join('\n\n')

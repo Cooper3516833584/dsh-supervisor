@@ -78,6 +78,7 @@ export async function collect(thread, opts = {}) {
     limits = [],
     turns = new Map(),
     seen = new Set()
+  const observations = new Map()
   const visibleCalls = new Set(),
     visibleResults = new Map()
   let active = '',
@@ -88,7 +89,11 @@ export async function collect(thread, opts = {}) {
       !line.includes('token_usage_record') &&
       !line.includes('event_msg') &&
       !line.includes('turn_context') &&
-      !(runId && line.includes('response_item') && line.includes('function_call'))
+      !(
+        runId &&
+        line.includes('response_item') &&
+        (line.includes('function_call') || line.includes('custom_tool_call'))
+      )
     )
       continue
     let x
@@ -102,6 +107,41 @@ export async function collect(thread, opts = {}) {
       t = Date.parse(x.timestamp)
     if (!p || !Number.isFinite(t)) continue
     if (runId && x.type === 'response_item' && p.call_id) {
+      if (['custom_tool_call', 'function_call'].includes(p.type)) {
+        const code = p.type === 'custom_tool_call',
+          text = code ? p.input : p.arguments
+        const direct = /^dsh_|^mcp__dsh[-_]supervisor__dsh_/.test(p.name || '')
+        const tools = code
+          ? [...String(text).matchAll(/(?:mcp__dsh[-_]supervisor__|\b)dsh_(\w+)\s*\(/g)].map((x) => x[1])
+          : direct
+            ? [p.name.split('dsh_').at(-1)]
+            : []
+        observations.set(p.call_id, {
+          t,
+          turn: active,
+          code,
+          tools,
+          shell: /\b(?:exec_command|write_stdin)\b/.test(code ? text : p.name),
+          input: text?.length || 0,
+          phase: markers.findLast((x) => x.time <= t)?.phase || 'preparation',
+        })
+      } else if (
+        ['custom_tool_call_output', 'function_call_output'].includes(p.type) &&
+        observations.has(p.call_id)
+      ) {
+        const record = observations.get(p.call_id)
+        const text = Array.isArray(p.output)
+          ? p.output.map((x) => x?.text || '').join('')
+          : typeof p.output === 'string'
+            ? p.output
+            : ''
+        record.output = text.length
+        record.truncated = /output (?:was )?truncated|truncated output|tokens truncated/i.test(text)
+        record.error =
+          /Script failed|exited with code [1-9]|"isError":\s*true|Traceback \(most recent call last\)/i.test(
+            text,
+          )
+      }
       if (p.type === 'function_call' && /^dsh_|^mcp__dsh[-_]supervisor__dsh_/.test(p.name || '')) {
         try {
           if (JSON.parse(p.arguments).runId === runId) visibleCalls.add(p.call_id)
@@ -153,7 +193,7 @@ export async function collect(thread, opts = {}) {
       id,
       guardian: !!guardian,
       model: p.model || turns.get(id)?.model || 'unknown',
-      phase: marker?.phase || 'preparation',
+      phase: t < start ? 'preparation' : t > end ? 'reporting' : marker?.phase || 'preparation',
       ...Object.fromEntries(keys.map((k) => [k, stats[k]])),
     })
   }
@@ -168,6 +208,33 @@ export async function collect(thread, opts = {}) {
     guardian = included.filter((x) => x.guardian)
   const lo = full ? Math.min(...selected.map((id) => turns.get(id)?.start ?? Infinity)) : start
   const hi = full ? Math.max(...selected.map((id) => turns.get(id)?.end ?? Date.now())) : end
+  const obs = [...observations.values()].filter((x) =>
+    full ? selected.includes(x.turn) : x.t >= start && x.t <= end,
+  )
+  const counts = (arr) => ({
+    roundTrips: arr.length,
+    inputCharacters: arr.reduce((s, x) => s + x.input, 0),
+    visibleCharacters: arr.reduce((s, x) => s + (x.output || 0), 0),
+    missingOutputs: arr.filter((x) => x.output == null).length,
+    possibleErrors: arr.filter((x) => x.error).length,
+    possibleTruncations: arr.filter((x) => x.truncated).length,
+  })
+  const publicTools = runId
+    ? {
+        scope: full ? 'containing turns' : 'run time window',
+        ...counts(obs),
+        codeMode: counts(obs.filter((x) => x.code)),
+        dshReferences: counts(obs.filter((x) => x.tools.length)),
+        shell: counts(obs.filter((x) => x.shell)),
+        mixed: counts(obs.filter((x) => x.shell && x.tools.length)),
+        byPhase: Object.fromEntries(
+          [...new Set(obs.map((x) => x.phase))].map((p) => [
+            p,
+            counts(obs.filter((x) => x.phase === p)),
+          ]),
+        ),
+      }
+    : undefined
   const quota = {}
   for (const k of ['primary', 'secondary']) {
     const data = limits.filter((x) => x.t >= lo && x.t <= hi && x[k]).map((x) => x[k])
@@ -191,6 +258,7 @@ export async function collect(thread, opts = {}) {
   return {
     workspaceHash: selected.length === 1 ? turns.get(selected[0])?.workspaceHash : undefined,
     available: !!main.length,
+    publicTools,
     hostVisibleCharacters: visibleResults.size
       ? [...visibleResults.values()].reduce((x, y) => x + y, 0)
       : null,
@@ -240,11 +308,13 @@ export async function usage(engine, r, a) {
               : x.action === 'repair'
                 ? 'repair'
                 : 'execution'
-            : x.kind === 'review_ready' || x.kind === 'check_error'
-              ? 'review'
-              : x.kind === 'decision' && x.phase !== 'DISCOVERY'
-                ? 'integration'
-                : 'planning',
+            : x.kind === 'review_ready' && x.phase === 'DISCOVERY'
+              ? 'inventoryReview'
+              : x.kind === 'review_ready' || x.kind === 'check_error'
+                ? 'review'
+                : x.kind === 'decision' && x.phase !== 'DISCOVERY'
+                  ? 'integration'
+                  : 'planning',
     }))
   let host
   try {
@@ -307,6 +377,7 @@ export async function usage(engine, r, a) {
     beforeBegin: host.beforeBegin,
     afterFinish: host.afterFinish,
     hostEffectiveTokens: host.runWindow?.main?.effective ?? null,
+    publicTools: host.publicTools,
     hostVisibleCharacters: host.hostVisibleCharacters ?? null,
     visibleToolResults: host.visibleToolResults ?? 0,
     archiveBytes: bytes,

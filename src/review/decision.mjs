@@ -11,6 +11,24 @@ export function approve(store, r, p, a) {
     )
     legacy.set(x.id, x.evidence)
   }
+  for (const m of a.manual || [])
+    for (const id of m.units) {
+      const unit = v.units.find((x) => x.id === id)
+      need(
+        unit &&
+          m.finding?.trim().length >= 12 &&
+          (unit.refs.includes(m.source) ||
+            [...unit.roots, ...unit.relations.flatMap((x) => [x.from, x.to])].some(
+              (root) =>
+                m.source === root ||
+                m.source === root.split('::')[0] ||
+                m.source.startsWith(root.split('::')[0] + ':'),
+            ) ||
+            (p.ledger?.[m.source]?.version === p.reviewId &&
+              unit.roots.some((root) => root.split('::')[0] === p.ledger[m.source].file))),
+        'Manual finding must identify a related source for ' + id,
+      )
+    }
   const probes = (p.probes || []).filter((x) => x.evidenceId === p.evidence && x.ok)
   for (const group of a.reviews || []) {
     need(
@@ -40,9 +58,17 @@ export function approve(store, r, p, a) {
         !selected[unit.id] && group.basis.some((id) => supports(unit, id)),
         'Include evidence for each unit exactly once',
       )
+      const scoped = a.manual?.find((x) => x.units.includes(unit.id))
+      const targeted = group.basis.some((id) =>
+        probes.some((x) => x.id === id && x.contract && x.contract === unit.contract),
+      )
       if (unit.level >= 3) {
         const linked = group.basis.filter((id) => supports(unit, id))
-        const hasProbe = linked.some((id) => probes.some((x) => x.id === id))
+        const hasProbe =
+          targeted ||
+          (!unit.contract &&
+            group.units.length === 1 &&
+            linked.some((id) => probes.some((x) => x.id === id)))
         const hasSource = linked.some(
           (id) =>
             id.startsWith('E') &&
@@ -52,12 +78,21 @@ export function approve(store, r, p, a) {
         const tested =
           unit.status === 'TESTED' && linked.some((id) => id.startsWith('T') || id === unit.bundle)
         need(
-          hasProbe || (hasSource && tested) || a.manualEvidence?.trim().length >= 12,
+          hasProbe ||
+            (hasSource && tested) ||
+            scoped ||
+            (!a.delivery &&
+              !a.manual &&
+              v.units.filter((u) => u.level >= 3 && !u.inherited).length === 1 &&
+              a.manualEvidence?.trim().length >= 12),
           'Supply linked implementation and test evidence, a passing probe or specific manualEvidence for a critical unit',
         )
       }
       selected[unit.id] = {
         hash: unit.hash,
+        targetedProbe: targeted,
+        dynamicVerified: !!(unit.dynamic && (targeted || scoped)),
+        manual: scoped,
         parts: unit.parts,
         probeArtifacts: probes
           .filter((x) => x.reusable && group.basis.includes(x.id) && supports(unit, x.id))
@@ -69,7 +104,8 @@ export function approve(store, r, p, a) {
     }
   }
   for (const u of v.units) {
-    if (u.inherited && !selected[u.id]) selected[u.id] = p.unitReviews[u.id]
+    if ((u.inherited || p.revalidated?.[u.id] === p.evidence) && !selected[u.id])
+      selected[u.id] = p.unitReviews[u.id]
     if (
       u.risks.length &&
       u.risks.every((id) => legacy.has(id)) &&

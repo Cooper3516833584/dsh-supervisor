@@ -1,3 +1,4 @@
+import { sourceId } from './canonical.mjs'
 import { buildIndex, verified } from '../analysis/index.mjs'
 import { graph } from './units.mjs'
 import { scrub, content, secret } from '../cache.mjs'
@@ -15,6 +16,11 @@ export async function inspect(engine, r, p, a) {
     review = store.load(r.id, p.reviewId)
   need(review.snapshotId, 'Refresh legacy evidence to use dsh_inspect')
   const manifest = store.load(r.id, review.snapshotId)
+  for (const u of review.units)
+    if (p.revalidated?.[u.id] === p.evidence) {
+      u.inherited = true
+      u.reasons = ['PROBE_REVALIDATED']
+    }
   const current = await engine.scan(p, spec)
   need(
     p.evidence === evidenceId && fingerprint(current) === fingerprint(manifest),
@@ -46,7 +52,7 @@ export async function inspect(engine, r, p, a) {
     return text.get(file)
   }
   function put(type, value, force = false, reference) {
-    const id = reference || type + fingerprint(value).slice(0, 14)
+    const id = reference || type + fingerprint(type === 'E' ? sourceId(value) : value).slice(0, 14)
     if (force && data[id]?.alreadyDelivered) data[id] = value
     if (!seen.has(id)) {
       seen.add(id)
@@ -63,227 +69,257 @@ export async function inspect(engine, r, p, a) {
   }
   for (const q of queries) {
     const mode = q.mode || 'review'
-    const units = review.units.filter(
-      (u) => (!q.units || q.units.includes(u.id)) && (!q.contract || u.contract === q.contract),
-    )
-    if (q.units)
-      need(
-        q.units.every((id) => units.some((u) => u.id === id)),
-        'Unknown unit',
+    try {
+      const units = review.units.filter(
+        (u) => (!q.units || q.units.includes(u.id)) && (!q.contract || u.contract === q.contract),
       )
-    if (q.contract) need(units.length, 'Unknown contract')
-    let value
-    if (mode === 'proof') {
-      need(Array.isArray(q.ids) && q.ids.length, 'Supply evidence IDs')
-      const visit = (id) => {
-        if (!Object.hasOwn(review.evidence, id)) {
-          const found = ledger[id]
-          need(found?.version === p.reviewId && found.file && found.start, 'Unknown evidence reference')
-          const { file, start, end = start } = found
-          put(
-            '',
-            {
-              file,
-              start,
-              end,
-              text: scrub(
-                source(file)
-                  .slice(start - 1, end)
-                  .join('\n'),
-              ),
-            },
-            true,
-            id,
-          )
+      if (q.units)
+        need(
+          q.units.every((id) => units.some((u) => u.id === id)),
+          'Unknown unit',
+        )
+      if (q.contract) need(units.length, 'Unknown contract')
+      let value
+      if (mode === 'proof') {
+        need(Array.isArray(q.ids) && q.ids.length, 'Supply evidence IDs')
+        const visit = (id) => {
+          if (!Object.hasOwn(review.evidence, id)) {
+            const found = ledger[id]
+            need(
+              found?.version === p.reviewId && found.file && found.start,
+              'Unknown evidence reference',
+            )
+            const { file, start, end = start } = found
+            put(
+              '',
+              {
+                file,
+                start,
+                end,
+                text: scrub(
+                  source(file)
+                    .slice(start - 1, end)
+                    .join('\n'),
+                ),
+              },
+              true,
+              id,
+            )
+            return id
+          }
+          const entry = review.evidence[id]
+          put('', entry, true, id)
+          if (entry.refs) for (const child of entry.refs) visit(child)
           return id
         }
-        const entry = review.evidence[id]
-        put('', entry, true, id)
-        if (entry.refs) for (const child of entry.refs) visit(child)
-        return id
-      }
-      value = q.ids.map(visit)
-    } else if (mode === 'unknowns') {
-      const refs = new Set(q.symbol ? [q.symbol] : units.flatMap((u) => u.roots))
-      value = Object.entries(review.unknowns || {})
-        .filter(([k]) => refs.has(k) || (q.symbol && k.endsWith('::' + q.symbol)))
-        .flatMap(([, v]) => v)
-    } else if (mode === 'flow' && (q.from || q.to)) {
-      need(q.from && q.to, 'Supply both endpoints')
-      if (!g) g = graph((await buildIndex(store, r, spec, manifest, new Map())).entries, r.analysis)
-      const start = g.resolve(q.from),
-        end = g.resolve(q.to)
-      const up = new Set(g.reach(end, 'up', Infinity)),
-        down = new Set(g.reach(start, 'down', Infinity))
-      need(start.length, 'Unknown flow origin')
-      const unknowns = [...down].flatMap((k) => g.uncertain.get(k) || [])
-      const endpointCalls = [...down].flatMap((k) =>
-        (g.nodes.get(k) || [])
-          .filter((row) => row.kind === 'Call' && (row.name === q.to || row.name.endsWith('.' + q.to)))
-          .map((row) => ({ from: k, call: row.name, line: row.line })),
-      )
-      if (!end.length)
-        for (const k of g.reach(
-          endpointCalls.map((x) => x.from),
-          'up',
-          Infinity,
-        ))
-          if (down.has(k)) up.add(k)
-      value = {
-        start,
-        end,
-        edges: g.edges.filter((x) => down.has(x.from) && up.has(x.to)),
-        endpointCalls,
-        unknowns,
-        controls: [...down]
-          .filter((id) => up.has(id))
-          .map((id) => ({
-            id,
-            records: (g.nodes.get(id) || []).filter(
-              (x) => x.effect || ['Guard', 'Write', 'Exit', 'Await', 'Cleanup'].includes(x.kind),
-            ),
-          })),
-        complete: false,
-      }
-    } else if (mode === 'source') {
-      const lines = source(q.file)
-      const ranges = q.ranges || [[1, lines.length]]
-      value = ranges.map((range) => {
-        const [start, end] = Array.isArray(range) ? range : [range.start, range.end]
-        need(
-          Number.isSafeInteger(start) &&
-            Number.isSafeInteger(end) &&
-            start >= 1 &&
-            end >= start &&
-            end <= lines.length,
-          'Use valid inclusive snapshot line numbers',
+        value = q.ids.map(visit)
+      } else if (mode === 'unknowns') {
+        const refs = new Set(q.symbol ? [q.symbol] : units.flatMap((u) => u.roots))
+        value = Object.entries(review.unknowns || {})
+          .filter(([k]) => refs.has(k) || (q.symbol && k.endsWith('::' + q.symbol)))
+          .flatMap(([, v]) => v)
+      } else if (mode === 'flow' && (q.from || q.to)) {
+        need(q.from && q.to, 'Supply both endpoints')
+        if (!g) g = graph((await buildIndex(store, r, spec, manifest, new Map())).entries, r.analysis)
+        const start = g.resolve(q.from),
+          end = g.resolve(q.to)
+        const up = new Set(g.reach(end, 'up', Infinity)),
+          down = new Set(g.reach(start, 'down', Infinity))
+        need(start.length, 'Unknown flow origin')
+        const unknowns = [...down].flatMap((k) => g.uncertain.get(k) || [])
+        const endpointCalls = [...down].flatMap((k) =>
+          (g.nodes.get(k) || [])
+            .filter((row) => row.kind === 'Call' && (row.name === q.to || row.name.endsWith('.' + q.to)))
+            .map((row) => ({ from: k, call: row.name, line: row.line })),
         )
-        return put(
-          'E',
-          { file: q.file, start, end, text: scrub(lines.slice(start - 1, end).join('\n')) },
-          true,
-        )
-      })
-    } else if (mode === 'search') {
-      need(q.text?.trim(), 'Use literal search text')
-      value = []
-      const skipped = []
-      for (const f of q.file ? [q.file] : Object.keys(manifest)) {
-        if (!q.file && !/\.(?:py|[cm]?[jt]sx?|md|ya?ml|json|ini|toml|txt)(?:\.example)?$/i.test(f))
-          continue
-        try {
-          source(f).forEach((line, i) => {
-            if (line.includes(q.text)) value.push(put('E', { file: f, line: i + 1, text: scrub(line) }))
-          })
-        } catch {
-          skipped.push(f)
+        if (!end.length)
+          for (const k of g.reach(
+            endpointCalls.map((x) => x.from),
+            'up',
+            Infinity,
+          ))
+            if (down.has(k)) up.add(k)
+        value = {
+          start,
+          end,
+          edges: g.edges.filter((x) => down.has(x.from) && up.has(x.to)),
+          endpointCalls,
+          unknowns,
+          controls: [...down]
+            .filter((id) => up.has(id))
+            .map((id) => ({
+              id,
+              records: (g.nodes.get(id) || []).filter(
+                (x) => x.effect || ['Guard', 'Write', 'Exit', 'Await', 'Cleanup'].includes(x.kind),
+              ),
+            })),
+          complete: false,
         }
-      }
-      value = { matches: value, skipped }
-    } else if (mode === 'diff') {
-      const kind = { phase: 'diff', attempt: 'attempt_diff', run: 'run_diff' }[q.scope || 'phase']
-      value = evidenceView(store, r, p, spec, { ...q, kind })
-    } else if (mode === 'failure')
-      value = review.diagnostics.filter((x) => !q.check || x.key === q.check)
-    else if (mode === 'delta')
-      value = {
-        files: review.attempt,
-        reasons: Object.fromEntries(units.map((u) => [u.id, u.reasons])),
-        open: units.filter((x) => !x.inherited).map((x) => x.id),
-        inherited: units.filter((x) => x.inherited).map((x) => x.id),
-      }
-    else if (q.symbol || ['symbol', 'callers', 'callees'].includes(mode)) {
-      if (!g) g = graph((await buildIndex(store, r, spec, manifest, new Map())).entries, r.analysis)
-      const ids = q.symbol ? g.resolve(q.symbol) : units.flatMap((x) => x.roots)
-      need(ids.length, 'Symbol unresolved. Use search or source.')
-      if (mode === 'callers' || mode === 'callees') {
-        value = g.edges.filter((x) => ids.includes(mode === 'callers' ? x.to : x.from))
-      } else
-        value = ids.map((id) => {
-          const node = g.definitions.get(id)
-          const rows = g.nodes.get(id) || []
-          const records = rows.filter((x) =>
-            mode === 'guards' || q.focus === 'guards'
-              ? x.kind === 'Guard'
-              : mode === 'effects'
-                ? x.effect
-                : mode === 'tests'
-                  ? x.kind === 'Assert'
-                  : !['Read', 'Import'].includes(x.kind),
+      } else if (mode === 'source') {
+        const lines = source(q.file)
+        const ranges = q.ranges || [[1, lines.length]]
+        value = ranges.map((range) => {
+          const [start, end] = Array.isArray(range) ? range : [range.start, range.end]
+          need(
+            Number.isSafeInteger(start) &&
+              Number.isSafeInteger(end) &&
+              start >= 1 &&
+              end >= start &&
+              end <= lines.length,
+            'Use valid inclusive snapshot line numbers',
           )
-          return {
-            id,
-            line: node?.line,
-            end: node?.end,
-            body:
-              mode === 'symbol' && !q.focus && node
-                ? put('E', {
-                    file: node.file,
-                    start: node.line,
-                    end: node.end,
+          return put(
+            'E',
+            { file: q.file, start, end, text: scrub(lines.slice(start - 1, end).join('\n')) },
+            true,
+          )
+        })
+      } else if (mode === 'search') {
+        need(q.text?.trim(), 'Use literal search text')
+        value = []
+        const skipped = []
+        for (const f of q.file ? [q.file] : Object.keys(manifest)) {
+          if (!q.file && !/\.(?:py|[cm]?[jt]sx?|md|ya?ml|json|ini|toml|txt)(?:\.example)?$/i.test(f))
+            continue
+          try {
+            source(f).forEach((line, i) => {
+              if (line.includes(q.text))
+                value.push(put('E', { file: f, line: i + 1, text: scrub(line) }))
+            })
+          } catch {
+            skipped.push(f)
+          }
+        }
+        value = { matches: value, skipped }
+      } else if (mode === 'diff') {
+        const kind = { phase: 'diff', attempt: 'attempt_diff', run: 'run_diff' }[q.scope || 'phase']
+        value = evidenceView(store, r, p, spec, { ...q, kind })
+      } else if (mode === 'failure')
+        value = review.diagnostics.filter((x) => !q.check || x.key === q.check)
+      else if (mode === 'delta')
+        value = {
+          files: review.attempt,
+          reasons: Object.fromEntries(units.map((u) => [u.id, u.reasons])),
+          open: units.filter((x) => !x.inherited).map((x) => x.id),
+          inherited: units.filter((x) => x.inherited).map((x) => x.id),
+        }
+      else if (q.symbol || ['symbol', 'callers', 'callees'].includes(mode)) {
+        if (!g) g = graph((await buildIndex(store, r, spec, manifest, new Map())).entries, r.analysis)
+        const ids = q.symbol ? g.resolve(q.symbol) : units.flatMap((x) => x.roots)
+        need(ids.length, 'Symbol unresolved. Use search or source.')
+        if (mode === 'callers' || mode === 'callees') {
+          value = g.edges.filter((x) => ids.includes(mode === 'callers' ? x.to : x.from))
+        } else
+          value = ids.map((id) => {
+            const node = g.definitions.get(id)
+            const rows = g.nodes.get(id) || []
+            const records = rows.filter((x) =>
+              mode === 'guards' || q.focus === 'guards'
+                ? x.kind === 'Guard'
+                : mode === 'effects'
+                  ? x.effect
+                  : mode === 'tests'
+                    ? x.kind === 'Assert'
+                    : !['Read', 'Import'].includes(x.kind),
+            )
+            return {
+              id,
+              line: node?.line,
+              end: node?.end,
+              body:
+                mode === 'symbol' && !q.focus && node
+                  ? put('E', {
+                      file: node.file,
+                      start: node.line,
+                      end: node.end,
+                      text: scrub(
+                        source(node.file)
+                          .slice(node.line - 1, node.end)
+                          .join('\n'),
+                      ),
+                    })
+                  : undefined,
+              records: mode === 'symbol' && !q.focus && node ? undefined : records,
+              unknown: g.unknown.get(id),
+            }
+          })
+      } else {
+        const fields = {
+          flow: ['guards', 'controls', 'writes', 'effects', 'hints', 'relations'],
+          effects: ['effects', 'hints'],
+          guards: ['guards'],
+          tests: ['cases', 'assertions'],
+          contract: ['contract', 'cases', 'assertions', 'warnings'],
+          review: q.include || ['changes', 'callers', 'guards', 'effects', 'tests', 'uncertainties'],
+        }[mode]
+        need(fields, 'Unknown inspect mode')
+        const map = {
+          changes: ['refs', 'signals', 'roots'],
+          callers: ['relations'],
+          callees: ['relations'],
+          tests: ['cases', 'assertions'],
+          uncertainties: ['warnings', 'unresolved', 'hints'],
+          flow: ['guards', 'controls', 'writes', 'effects', 'hints'],
+          contract: ['contract'],
+        }
+        value = units.map((u) => {
+          const v = { unit: u.id, title: u.title, status: u.status, inherited: u.inherited }
+          for (const k of fields.flatMap((f) => map[f] || [f])) {
+            need(Object.hasOwn(u, k), 'Unknown evidence section ' + k)
+            if (k === 'refs') v.refs = u.refs.map((key) => put('', review.evidence[key], !!q.units, key))
+            else if (k === 'contract') v.contract = review.contracts.find((x) => x.id === u.contract)
+            else if (
+              k === 'controls' ||
+              k === 'assertions' ||
+              k === 'guards' ||
+              k === 'effects' ||
+              k === 'writes'
+            ) {
+              v[k] = (u[k] || []).map(([symbol, line, ...meta]) => {
+                const file = symbol.split('::')[0]
+                const end = Number.isInteger(meta.at(-1)) ? meta.at(-1) : line
+                return [
+                  symbol,
+                  put('E', {
+                    file,
+                    line,
+                    end,
                     text: scrub(
-                      source(node.file)
-                        .slice(node.line - 1, node.end)
+                      source(file)
+                        .slice(line - 1, end)
                         .join('\n'),
                     ),
-                  })
-                : undefined,
-            records: mode === 'symbol' && !q.focus && node ? undefined : records,
-            unknown: g.unknown.get(id),
+                  }),
+                  ...meta,
+                ]
+              })
+            } else v[k] = u[k]
           }
+          return v
         })
-    } else {
-      const fields = {
-        flow: ['guards', 'writes', 'effects', 'hints', 'relations'],
-        effects: ['effects', 'hints'],
-        guards: ['guards'],
-        tests: ['cases', 'assertions'],
-        contract: ['contract', 'cases', 'assertions', 'warnings'],
-        review: q.include || ['changes', 'callers', 'guards', 'effects', 'tests', 'uncertainties'],
-      }[mode]
-      need(fields, 'Unknown inspect mode')
-      const map = {
-        changes: ['refs', 'signals', 'roots'],
-        callers: ['relations'],
-        callees: ['relations'],
-        tests: ['cases', 'assertions'],
-        uncertainties: ['warnings', 'unresolved', 'hints'],
-        flow: ['guards', 'writes', 'effects', 'hints'],
-        contract: ['contract'],
       }
-      value = units.map((u) => {
-        const v = { unit: u.id, title: u.title, status: u.status, inherited: u.inherited }
-        for (const k of fields.flatMap((f) => map[f] || [f])) {
-          need(Object.hasOwn(u, k), 'Unknown evidence section ' + k)
-          if (k === 'refs') v.refs = u.refs.map((key) => put('', review.evidence[key], !!q.units, key))
-          else if (k === 'contract') v.contract = review.contracts.find((x) => x.id === u.contract)
-          else if (k === 'assertions' || k === 'guards' || k === 'effects' || k === 'writes') {
-            v[k] = u[k].map(([symbol, line, ...meta]) => {
-              const file = symbol.split('::')[0]
-              const end = Number.isInteger(meta.at(-1)) ? meta.at(-1) : line
-              return [
-                symbol,
-                put('E', {
-                  file,
-                  line,
-                  end,
-                  text: scrub(
-                    source(file)
-                      .slice(line - 1, end)
-                      .join('\n'),
-                  ),
-                }),
-                ...meta,
-              ]
-            })
-          } else v[k] = u[k]
-        }
-        return v
+      results.push({ mode, value })
+    } catch (err) {
+      if (!a.queries) throw err
+      const key = q.symbol?.split(/::|\./).at(-1)
+      const candidates =
+        key && g ? [...g.definitions.keys()].filter((x) => x.split(/::|\./).at(-1) === key) : []
+      results.push({
+        mode,
+        status: 'unresolved',
+        error: scrub(err.message),
+        alternatives: candidates.length
+          ? candidates.map((symbol) => ({ mode: 'symbol', symbol }))
+          : key
+            ? [{ mode: 'search', text: key }]
+            : [{ mode: 'review' }],
       })
     }
-    results.push({ mode, value })
   }
-  need(p.evidence === evidenceId, 'Evidence changed during inspection')
+  need(
+    fingerprint(await engine.scan(p, spec)) === fingerprint(manifest) && p.evidence === evidenceId,
+    'Evidence changed during inspection',
+  )
   for (const id of seen) {
     const file = data[id]?.file
     ledger[id] = {

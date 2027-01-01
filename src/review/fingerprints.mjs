@@ -1,4 +1,5 @@
 import { fingerprint } from '../checks.mjs'
+import { canonical, ordered, disposition } from './canonical.mjs'
 const uniq = (xs) => [...new Set(xs)].sort()
 const fileOf = (id) => id.split('::')[0]
 const isTest = (f) => /(?:^|[./_])(?:tests?|spec|__tests__)(?:[./_]|$)/i.test(f)
@@ -21,11 +22,13 @@ export function dependencyIndex(g, index, after) {
     marks.set(id, value)
     return value
   }
-  const extra = Object.keys(after).filter((f) =>
-    /(?:^|\/)(?:conftest\.py|pyproject\.toml|pytest\.ini|package\.json|.*\.lock|requirements[^/]*|[^/]*(?:config|settings|fixture)[^/]*)$|\.(?:json|toml|ini|ya?ml)(?:\.example)?$/i.test(
-      f,
-    ),
-  )
+  const extra = Object.keys(after)
+    .sort()
+    .filter((f) =>
+      /(?:^|\/)(?:conftest\.py|pyproject\.toml|pytest\.ini|package\.json|.*\.lock|requirements[^/]*|[^/]*(?:config|settings|fixture)[^/]*)$|\.(?:json|toml|ini|ya?ml)(?:\.example)?$/i.test(
+        f,
+      ),
+    )
   const imports = new Map()
   for (const [file, rows] of Object.entries(index.entries))
     imports.set(
@@ -69,38 +72,57 @@ export function dependencyIndex(g, index, after) {
         ? files.includes(f) || testFiles.some((t) => t.startsWith(f.replace(/conftest\.py$/, '')))
         : !isTest(f) || !!testFiles.length,
     )
-    const dynamic = uncertain.some((x) => x.kind === 'DYNAMIC') || deps.some((k) => g.duplicates.has(k))
+    const dynamicSites = ordered(
+      uncertain
+        .filter((x) => x.kind === 'DYNAMIC')
+        .map((x) => [x.from, x.call, x.effect, uniq(x.candidates)]),
+    )
+    const dynamic = !!dynamicSites.length || deps.some((k) => g.duplicates.has(k))
+    const criticalDynamic =
+      deps.some((k) => g.duplicates.has(k)) ||
+      (direct.some((x) => x.effect || x.kind === 'DYNAMIC') && !prior?.targetedProbe)
+    const knownDynamic =
+      prior?.dynamicVerified && prior?.parts?.uncertainty === fingerprint(dynamicSites)
     const reasons = []
     const parts = {
+      uncertainty: fingerprint(dynamicSites),
       contract: fingerprint([
-        item.contract,
+        canonical(item.contract),
         item.level,
-        item.risks.map((x) => [x.file, x.reason, x.scope, x.side]).sort(),
+        ordered(item.risks.map((x) => [x.file, x.reason, x.scope, x.side])),
       ]),
       implementation: fingerprint(uniq(roots).map(mark)),
       dependencies: fingerprint([
         deps.filter((k) => !roots.includes(k) && !isTest(fileOf(k))).map(mark),
         candidates.map(mark),
-        uncertain.map((x) => [x.from, x.call, x.kind]),
+        ordered(uncertain.map((x) => [x.from, x.call, x.kind, uniq(x.candidates)])),
         config.filter((f) => !isTest(f)).map((f) => [f, after[f]]),
       ]),
       tests: fingerprint([
-        cases,
-        commands,
+        ordered(cases),
+        canonical(commands),
+        [
+          process.platform,
+          process.version,
+          process.arch,
+          process.env.VIRTUAL_ENV || null,
+          process.env.PYTEST_ADDOPTS || null,
+        ],
         helpers.map(mark),
         deps.filter((k) => isTest(fileOf(k))).map(mark),
         config.filter(isTest).map((f) => [f, after[f]]),
       ]),
       evidence: fingerprint([
-        unavailable,
-        warnings.map((x) => x.replace(/ \d+ /g, ' ')),
-        e.coverage.uncovered.filter((f) => files.includes(f)),
+        uniq(unavailable),
+        uniq(warnings.map((x) => x.replace(/ \d+ /g, ' '))),
+        uniq(e.coverage.uncovered.filter((f) => files.includes(f))),
       ]),
     }
     const hash = fingerprint(parts)
     if (!prior) reasons.push('NEW')
     else
       for (const [k, label] of Object.entries({
+        uncertainty: 'UNCERTAINTY_CHANGED',
         contract: 'CONTRACT_CHANGED',
         implementation: 'IMPLEMENTATION_CHANGED',
         dependencies: 'DEPENDENCY_CHANGED',
@@ -116,9 +138,8 @@ export function dependencyIndex(g, index, after) {
       item.risks.some((x) => /unavailable|excluded|missing/i.test(x.reason))
     if (gap) reasons.push('ANALYSIS_GAP')
     if (
-      dynamic ||
+      (dynamic && (criticalDynamic || !knownDynamic)) ||
       (!prior && direct.some((x) => x.effect)) ||
-      prior?.basis?.some((id) => id.startsWith('P')) ||
       e.results.some((x) => x.expired || x.checkError) ||
       e.outside.length ||
       cases.some((x) => x.status !== 'passed') ||
@@ -126,9 +147,18 @@ export function dependencyIndex(g, index, after) {
       policy?.incremental === false
     )
       reasons.push('REVERIFY')
+    const probeOnly =
+      !!prior &&
+      prior.hash === hash &&
+      !reasons.length &&
+      !!prior.basis?.some((id) => id.startsWith('P'))
+    if (probeOnly) reasons.push('REVERIFY')
     const inherited = !!prior && !reasons.length && prior.hash === hash
     if (!reasons.length) reasons.push(inherited ? 'INHERITED' : 'REVERIFY')
     return {
+      disposition: inherited ? 'INHERITED' : disposition(reasons, prior, hash, parts),
+      retained: prior ? Object.keys(parts).filter((k) => prior.parts?.[k] === parts[k]) : [],
+      probeOnly,
       parts,
       hash,
       reasons,

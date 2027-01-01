@@ -1,3 +1,7 @@
+# Short verification actions
+
+Pass delivery and optional contract to dsh_review. For Python action function_cases use verification {"target":"options.read_limit","cases":[{"args":[{}],"expected":8},{"args":[{"limit":0}],"expected":0}]}. Only run trusted code. An isolated copy does not sandbox execution. For pytest action selected_tests use verification {"ids":["T1"]} with current T references from one runner. Other actions include failed_cases with verification.failures, changed_tests for changed pytest modules, compare for original failure replay and integration for a full recheck. For a reusable probe set verification.reuse false when rerunning would be inappropriate. Replay never automatically accepts a phase.
+
 # Behavioral verification
 
 ## Contracts

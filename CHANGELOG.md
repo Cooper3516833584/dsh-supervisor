@@ -1,3 +1,12 @@
+# 2.7.0
+
+- Resolve unambiguous thread context and current delivery references. Retain explicit request IDs, JSON views and cursor support.
+- Compile detailed phase briefs from shared facts. Add verified source copy preparation, section recovery and independent batch query results.
+- Canonicalize unordered dependency and test collections. Preserve ordered command arguments, partial findings, scoped critical evidence and reusable probes.
+- Retain partial verification on drift and timeouts. Support same-phase corrections, explicit scope extensions and redundant cancellation checks.
+- Add pytest progress journals, normalized baseline comparisons, selected tests and isolated Python function cases.
+- Record issue history, run and turn measurements, public Code Mode activity and optional report exports.
+
 # 2.6.0
 
 - Use host-compatible range objects, legacy normalization, structured errors, an inspection fallback and a real Codex CLI regression.

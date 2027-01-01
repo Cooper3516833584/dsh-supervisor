@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { monitor } from './verification/progress.mjs'
 import { spawn } from 'node:child_process'
 import { need, win, save, json } from './dsh/util.mjs'
 
@@ -247,7 +248,9 @@ export async function execute(root, c, dir) {
         TMP: temp,
       }
       const remaining = Math.max(1, deadline - Date.now())
+      const progress = monitor(temp, c, env)
       result = await runOnce(root, c, dir, env, path.join(temp, 'base'), remaining)
+      if (progress) result.progress = progress()
     } finally {
       try {
         if (temp) fs.rmSync(temp, { recursive: true, force: true, maxRetries: 1 })
@@ -418,7 +421,7 @@ export async function verify(
   const before = await scan()
   for (const key of p.checks) {
     const c = plan.checks[key],
-      r = await execute(p.cwd, c, dir)
+      r = await execute(p.cwd, { ...c, recordProgress: c.recordProgress ?? plan.recordProgress }, dir)
     let prior
     if (c.baseline) {
       const original = json(baseFile(dir, { id: originalId })).results.find((x) => x.key === key)
@@ -461,6 +464,16 @@ export async function verify(
   if (drift.length) {
     const error = Error('Workspace changed during checks. Stabilize files and verify again')
     error.drift = { count: drift.length, sample: drift }
+    error.partial = {
+      ...changes(baseline, after, p.writes),
+      after,
+      results,
+      fingerprint: fingerprint(after),
+      coverage: { uncovered: [] },
+      ok: false,
+      manual: true,
+      drift: error.drift,
+    }
     throw error
   }
   const diff = changes(baseline, after, p.writes)

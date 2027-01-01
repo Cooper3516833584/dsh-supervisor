@@ -2,6 +2,7 @@ import { workerData, parentPort } from 'node:worker_threads'
 import { pythonBatch, symbols, analyze } from '../analysis.mjs'
 import { verified } from './index.mjs'
 const { fresh, raw, cwd } = workerData
+const restricted = []
 const entries = Object.create(null),
   diffs = Object.create(null),
   batch = [],
@@ -15,7 +16,8 @@ for (const [f, mark] of Object.entries(fresh)) {
   try {
     const b = verified(cwd, f, mark).toString()
     texts.set(f, [b, add(f, b)])
-  } catch {
+  } catch (err) {
+    if (err.message === 'Restricted source') restricted.push(f)
     entries[f] = null
   }
 }
@@ -32,4 +34,4 @@ for (const [file, x] of raw) {
     diffs[file] = null
   }
 }
-parentPort.postMessage({ entries, diffs })
+parentPort.postMessage({ restricted, entries, diffs })

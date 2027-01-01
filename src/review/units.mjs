@@ -1,3 +1,5 @@
+import { sourceId } from './canonical.mjs'
+import { ordered } from './canonical.mjs'
 import { dependencyIndex } from './fingerprints.mjs'
 import { packet } from './packet.mjs'
 import { definition } from '../analysis.mjs'
@@ -99,7 +101,7 @@ export function graph(entries, config = {}) {
     back,
   }
 }
-export function inventory(report, entries) {
+export function inventory(report, entries, index = {}) {
   const facts = [],
     seen = new Set(),
     files = Object.keys(entries)
@@ -121,28 +123,53 @@ export function inventory(report, entries) {
             ([kind, s]) => (definition(kind) || kind === 'Binding' || kind === 'Import') && s === name,
           )
         : []
-    const status =
-      paths.length > 1
-        ? 'AMBIGUOUS'
-        : !resolved
-          ? /(^|\/)(?:runtime|storage|private|logs|cache|tmp)\//.test(file)
+    const prefix = report.slice(0, m.index)
+    const context =
+      prefix
+        .split(/\n/)
+        .at(-1)
+        .replace(/^\s*[-*]?\s*$/, '')
+        .trim() ||
+      prefix
+        .split(/\n/)
+        .filter((x) => /^#+ /.test(x))
+        .at(-1) ||
+      ''
+    const planned = /^(?:#+\s*|[-*]\s*)?(?:planned|proposed|new file|additions?)\b/i.test(context)
+    const runtime = /^(?:#+\s*|[-*]\s*)?runtime\b/i.test(context)
+    const status = index.restricted?.includes(file)
+      ? 'RESTRICTED'
+      : index.unavailable?.includes(file)
+        ? 'UNAVAILABLE'
+        : !resolved && !paths.length && planned
+          ? 'PLANNED'
+          : !resolved && !paths.length && runtime
             ? 'RUNTIME_PATH'
-            : 'MISSING'
-          : name && symbols.length !== 1
-            ? symbols.length
+            : paths.length > 1
               ? 'AMBIGUOUS'
-              : 'UNSUPPORTED'
-            : line && name && !symbols.some((x) => x[2] <= +line && x[3] >= +line)
-              ? 'LOCATION_MISMATCH'
-              : exact
-                ? 'MATCHED'
-                : 'UNIQUE_SHORT_PATH'
+              : !resolved
+                ? /(^|\/)(?:runtime|storage|private|logs|cache|tmp)\//.test(file)
+                  ? 'RUNTIME_PATH'
+                  : 'MISSING'
+                : name && symbols.length !== 1
+                  ? symbols.length
+                    ? 'AMBIGUOUS'
+                    : 'UNSUPPORTED'
+                  : line && name && !symbols.some((x) => x[2] <= +line && x[3] >= +line)
+                    ? 'LOCATION_MISMATCH'
+                    : exact
+                      ? 'MATCHED'
+                      : 'UNIQUE_SHORT_PATH'
     facts.push({ file, name, line, resolved, status })
   }
-  const unresolved = facts.filter((x) => !['MATCHED', 'UNIQUE_SHORT_PATH'].includes(x.status))
+  const unresolved = facts.filter(
+    (x) => !['MATCHED', 'PLANNED', 'RUNTIME_PATH', 'UNIQUE_SHORT_PATH'].includes(x.status),
+  )
   return {
     references: facts.length,
-    matched: facts.length - unresolved.length,
+    matched: facts.filter((f) => ['MATCHED', 'UNIQUE_SHORT_PATH'].includes(f.status)).length,
+    planned: facts.filter((f) => f.status === 'PLANNED'),
+    runtime: facts.filter((f) => f.status === 'RUNTIME_PATH'),
     unresolved,
     aliases: facts.filter((x) => x.status === 'UNIQUE_SHORT_PATH'),
     scope: 'Paths and definitions only. Check behavior independently.',
@@ -188,6 +215,15 @@ function explain(nodes) {
   return out
 }
 export function assemble(r, p, spec, e, review, index, after, raw) {
+  index = {
+    ...index,
+    entries: Object.fromEntries(
+      Object.keys(index.entries)
+        .sort()
+        .map((k) => [k, index.entries[k]]),
+    ),
+    unavailable: [...index.unavailable].sort(),
+  }
   const g = graph(index.entries, r.analysis)
   const groups = new Map(),
     sources = new Map(),
@@ -257,7 +293,7 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
     evidence = {},
     evaluate = dependencyIndex(g, index, after)
   const add = (type, value) => {
-    const key = type + fingerprint(value).slice(0, 14)
+    const key = type + fingerprint(type === 'E' ? sourceId(value) : value).slice(0, 14)
     evidence[key] = value
     return key
   }
@@ -281,12 +317,13 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
     const related = new Set(linked)
     const unresolved = unique(roots.flatMap((k) => g.unknown.get(k) || []))
     const testIds = linked.filter((k) => isTest(k.split('::')[0]))
-    const cases = [
+    const cases = ordered([
       ...new Map(
         testIds.flatMap((k) => testCase(k, tests)).map((t) => [JSON.stringify([t.key, t.id]), t]),
       ).values(),
-    ]
-    const guards = [],
+    ])
+    const controls = [],
+      guards = [],
       effects = [],
       writes = [],
       assertions = [],
@@ -329,6 +366,7 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
       }
       for (const x of arr) {
         if (x.kind === 'Guard') guards.push([id, x.line, scrub(x.name), x.end])
+        if (['Await', 'Cleanup', 'Exit'].includes(x.kind)) controls.push([id, x.line, x.kind, x.end])
         if (x.effect) effects.push([id, x.line, x.name, x.effectType, x.end])
         if (x.kind === 'Write') writes.push([id, x.line, x.name, x.detail, x.end])
         if (x.kind === 'Assert') assertions.push([id, x.line, x.name, x.end])
@@ -392,6 +430,7 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
     const unit = {
       id: item.id,
       title: item.title,
+      invariant: item.contract?.invariants,
       level: item.level,
       contract: item.contract?.id,
       roots,
@@ -404,6 +443,7 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
       warnings,
       unresolved,
       guards,
+      controls,
       effects,
       writes,
       assertions,

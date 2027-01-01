@@ -1,3 +1,7 @@
+# Binding and delivery
+
+The short form binds a D reference to the thread, run, phase, dispatch and evidence. A consuming decision, recheck or answer acknowledges just that event. Read-only calls and probes do not advance it. Use explicit requestId for transport retries that lack a delivery reference. Check status after a lost connection. Never regenerate a begin on a timeout. Use manual ackThrough only for fully consumed legacy batches.
+
 # Events and recovery
 
 - A tool timeout says nothing about delivery. Check dsh_status for the existing run and dispatch. PREPARING includes an asynchronous stability check. VERIFYING can have a saved report while evidence is still pending. Reattach once via dsh_wait with runId and last consumed ackThrough if the original call ended and work is active. Use the same long Code Mode yield. Never redispatch an active phase. Avoid taking over, rescanning business code, launching a replacement run or modifying the workspace on a transport or scan failure.

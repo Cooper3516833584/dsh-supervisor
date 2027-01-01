@@ -191,7 +191,7 @@ async function request(name: string, args: any, signal: AbortSignal) {
 }
 async function serve() {
   const server = new Server(
-    { name: 'dsh-supervisor', version: '2.6.0' },
+    { name: 'dsh-supervisor', version: '2.7.0' },
     { capabilities: { tools: {} } },
   )
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -208,7 +208,11 @@ async function serve() {
       bindHost(typeof thread === 'string' ? thread : args.hostThreadId)
       delete args.hostThreadId
       const response = await request(def.name.slice(4), args, signal)
-      return { content: [{ type: 'text', text: JSON.stringify(response) }] }
+      return {
+        content: [
+          { type: 'text', text: typeof response === 'string' ? response : JSON.stringify(response) },
+        ],
+      }
     } catch (e: any) {
       return { isError: true, content: [{ type: 'text', text: JSON.stringify(errorResponse(e)) }] }
     }

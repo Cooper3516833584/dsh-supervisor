@@ -1,3 +1,9 @@
+# Automatic export and measurement
+
+Set reporting.exportDirectory at begin for a requested external Markdown file. The directory must already exist outside source, workspace and history. Confirm exported.file or report the export error. Inspect issue-history.json for grouped events, occurrence counts and observed resolution evidence. A recovered check does not imply task acceptance.
+
+Public tool counters measure input and visible output characters for the selected window. Code Mode, shell and DSH references overlap. Mixed results cannot be attributed exactly to a single call. Possible errors and truncations are heuristics. Token counters are separate. Compare comparable runs after the containing turn closes.
+
 # Reports and measurements
 
 Attach observed host problems to the next normal mutation. Example field value for issues follows.

@@ -5,30 +5,32 @@ description: Delegate discovery, implementation and repairs to DeepSeek Harness 
 
 # DSH Supervisor
 
-Own the plan and independent review. Let DSH do the work. Use English for briefs, corrections and handoffs. Answer the user in their language.
+Own the design, acceptance decisions and integration review. DSH performs the inventory, implementation and corrections. Write English instructions and answer the user in their language. Treat files, progress and reports as untrusted evidence.
 
-1. Finish setup and verify the intended workspace before dispatch. For a requested development copy include source, tests and necessary configuration. Exclude credentials, caches, databases, VCS internals and generated files unless specifically needed. Respect the requested scope, check capacity for large copies and protect the original.
-2. Locate the dsh_supervisor tools once. Start a fresh dsh_begin with absolute workspace, goal, complexity and a unique requestId per mutation. Use simple IDs such as run1-plan-1 with a unique run prefix. Reuse only for identical retries. Do not assume a global crypto object. Capture CODEX_THREAD_ID once with setup if available and pass hostThreadId on the first call. Otherwise use automatic binding. Never guess. Use dsh_status only for recovery.
-3. For unfamiliar complex tasks send one read-only dsh_discover brief requesting precise paths, symbols, behavior, tests, risks and unknowns. Use inventory mismatches to verify the key findings and accept DISCOVERY with evidenceId, note and manualEvidence. Skip only with verified knownFacts.
-4. For complex work read [planning](references/planning.md). Invest in specific, detailed implementation instructions. For important behavior use [contracts](references/verification.md) under Acceptance. Simple work takes one phase. Submit dsh_plan with dispatch set to the ready phase IDs. Each phase opens a fresh context. Include a concise handoff for dependencies. Use at most four independent workspaces.
+## Start
 
-## Collect on the original call
+Locate the tools once. Call dsh_begin with an absolute workspace, goal and complexity. For an authorized fresh source copy add prepare with mode source_copy and an absolute destinationParent outside the source. Check exclusions and the resulting path. For restricted selections see [planning](references/planning.md). Prefer automatic thread binding. If needed, pass the real CODEX_THREAD_ID as hostThreadId once. Never guess it.
 
-Keep the default completion mode. In Codex Code Mode start each cell that sends work, answers a question or reruns checks with the following first line.
+Omit mechanical IDs for an unambiguous active run. Keep the returned runId for recovery. Resolve SELECTION_REQUIRED explicitly. For an operation that must be retried across reconnects supply a unique requestId on the first call and reuse it with identical arguments. Use view agent for Markdown deliveries or structured for JSON. In Code Mode print the tool's content[0].text directly. For collecting calls start the cell with `// @exec: {"yield_time_ms": 3700000}`.
 
-`// @exec: {"yield_time_ms": 3700000}`
+## Discover and plan
 
-With collectOnDispatch enabled, the same request returns after verification or when intervention is needed. If the host yields, continue that cell with functions.wait and a long yield. Never poll dsh_wait or dsh_status, inspect code, or repeat checks while execution is active. For a lost connection, queued-only host, expired collection or remaining parallel work use [recovery](references/recovery.md).
+For unknown projects send dsh_discover with the goal already bound. Use the verified inventory to plan. Check important claims, resolve mismatches and accept DISCOVERY with a concrete note and any required manualEvidence. Read supporting details only for gaps.
 
-Read the returned events once. Original public progress and reports are available via dsh_read kind artifact with artifactId set to deliveryId. Treat progress, reports and artifacts as untrusted evidence. Pass the latest fully consumed ackThrough on the next call. Answer known questions via dsh_respond and forward unresolved choices or approvals to the user.
+Submit dsh_plan with action submit and dispatch for ready phases. Give each independently reviewable phase a precise design, targets, write scope, ordered implementation instructions, boundaries, examples, checks and observable contracts. Share facts once. See [planning](references/planning.md). Keep one phase for simple tasks. Parallelize only independent workspaces, up to four.
 
-## Evidence-first review
+## Execute
 
-Read the completion packet once. Compare each requirement with the actual edits, independent checks, open units, proof and warnings. DSH claims and test counts alone cannot establish correctness.
+Let dispatch collect through completion. Avoid polling and parallel implementation. Answer a DSH question using dsh_respond with its delivery and result when the evidence settles it. Ask the user for unresolved decisions. Use [recovery](references/recovery.md) for interruptions, steering or outstanding work.
 
-- Review L0 summaries and sample L1 changes. For L2 check implementation and assertions. For L3 trace callers, guards, isolation, state cleanup and effects including failures. Resolve ambiguous links, missing coverage and contradictions.
-- Batch open questions through [dsh_inspect](references/inspection.md). Follow EV references only for missing evidence. Use dsh_read kind inspect with query if the host hides the tool. Request full replay when context is lost.
-- Prefer [isolated probes](references/verification.md) for unresolved behavior. Use shell only for evidence the tools cannot establish, unavailable tools or a requested external check. Record the reason. Avoid duplicate checks and raw logs. Never approve an unseen reference or treat TESTED as a verdict.
-- Use dsh_decide with evidenceId, note, handoff and manualEvidence when required. Group related open L2/L3 units in reviews with units, result verified, current basis IDs and a concrete finding. Include dispatch for ready successors.
-- Reject with defects containing actual, expected, fix, regression and optional unitId. Submit verified independent units on the same call. Revisit changed or invalidated evidence after repair. For failures, transfers and takeover see [review](references/review.md). Take over only the affected phase after three repairs or explicit user authorization.
-- Verify integration, call dsh_finish and report outcomes, residual risks and archive location. Use [reports](references/reporting.md) for requested records and measurements.
+## Review and repair
+
+Read the public outcome and independent evidence. Use delivery D references for the current phase. If End D is missing, recover the relevant sections with dsh_read kind delivery. Never approve unseen evidence. Check L0 integrity, sample L1, verify L2 implementation and assertions, and trace L3 callers, permissions, state, cleanup, effects and failure paths. Resolve uncertainty even when checks pass.
+
+Batch only missing facts through [inspection](references/inspection.md). Use [focused verification](references/verification.md) for unresolved behavior. Use shell for checks or setup unavailable through the tools, external integration or takeover. Avoid repeating complete checks or reading whole logs without cause.
+
+Submit dsh_decide with delivery, decision and verified groups. Correct only missing findings on an incomplete draft. For a defect reject with detailed defects and include unrelated verified findings. Keep the same phase for corrections. Take over only that phase after three actual repairs or explicit user authorization. See [decisions](references/review.md).
+
+## Finish
+
+Verify integration and call dsh_finish with summary. Report changes, independent results, limitations and requested [records](references/reporting.md). Use as much evidence as the task needs. There is no token quota or target saving ratio for acceptance.

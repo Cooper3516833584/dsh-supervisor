@@ -1,0 +1,136 @@
+import { need } from '../dsh/util.mjs'
+const json = (x) => JSON.stringify(x)
+function renderEvent(e, opts) {
+  const sections = {}
+  const lines = (name, ...parts) => {
+    sections[name] = parts.filter((x) => x != null && x !== '').join('\n')
+  }
+  if (opts.units)
+    need(
+      opts.units.every((id) => e.units?.some((u) => u.id === id) || e.inheritedUnits?.includes(id)),
+      'Unknown delivery unit',
+    )
+  const units = (e.units || []).filter((u) => !opts.units || opts.units.includes(u.id))
+  const used = new Set(units.flatMap((u) => u.focus || []))
+  lines(
+    'execution',
+    e.progressCount ? 'Public progress records ' + e.progressCount : undefined,
+    e.report,
+    e.progress?.map((p) => (p.issue || p.milestone ? json(p) : p.text || json(p))).join('\n'),
+    e.inventory && json(e.inventory),
+    e.deliveryId && 'Original public record ' + e.deliveryId,
+  )
+  lines(
+    'verification',
+    ...(e.checks || []).map((c) => json(c)),
+    ...(e.diagnostics || []).map((d) => json(d)),
+    e.replayedProbes && 'Fresh probes ' + json(e.replayedProbes),
+    e.baselineFailures?.length ? 'Baseline acknowledgement ' + e.baselineFailures.join(' ') : null,
+    e.outsidePaths?.length ? 'Outside scope ' + json(e.outsidePaths) : null,
+    e.drift && 'Drift ' + json(e.drift),
+    e.uncovered?.length ? 'Uncovered ' + json(e.uncovered) : null,
+    e.manual ? 'Manual coverage finding required' : null,
+    e.analysisGaps?.length ? 'Analysis gaps ' + json(e.gapDetails || e.analysisGaps) : null,
+    e.analysisError,
+  )
+  lines('changes', ...(e.edits || []).map((row) => row.join(' ')))
+  lines(
+    'contracts',
+    e.inheritedUnits?.length ? 'Retained ' + e.inheritedUnits.join(' ') : null,
+    ...units.map((u) =>
+      [
+        '### ' + u.id + ' · L' + u.level + ' · ' + u.title + ' · ' + u.status + ' · ' + u.disposition,
+        u.invariant?.join('\n'),
+        u.delta?.length ? 'Delta ' + u.delta.join(', ') : null,
+        u.retained?.length ? 'Unchanged ' + u.retained.join(', ') : null,
+        'Bundle ' + u.basis.join(' ') + (u.focus?.length ? ' · Source ' + u.focus.join(' ') : ''),
+        u.testEvidence ? 'Tests ' + u.testEvidence + ' (' + u.tests + ')' : null,
+        u.effects?.length ? 'Effects ' + u.effects.join(', ') : null,
+        u.signals?.join(', '),
+        u.warnings?.join('\n'),
+        u.hints && json(u.hints),
+        u.uncertain ? 'Unresolved calls ' + u.uncertain : null,
+        u.suggestion,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    ),
+  )
+  lines(
+    'proof',
+    ...Object.entries(e.proof || {})
+      .filter(([id]) => !opts.units || used.has(id))
+      .map(([id, item]) =>
+        item.text
+          ? id +
+            ' ' +
+            item.file +
+            ':' +
+            (item.line ?? item.start) +
+            '-' +
+            item.end +
+            ' ' +
+            (item.side || '') +
+            '\n' +
+            item.text
+          : id + ' ' + json(item),
+      ),
+  )
+  const names = Object.keys(sections).filter((k) => sections[k])
+  if (opts.section)
+    need(
+      Object.hasOwn(sections, opts.section),
+      'Unknown section. Use ' + Object.keys(sections).join(', '),
+    )
+  const ref = e.delivery || 'D' + e.seq
+  return [
+    '# ' + ref + ' · ' + e.phase + ' · ' + (e.state || e.kind),
+    'Sections ' + names.join(', '),
+    e.verification && [e.execution, e.verification, e.completeness, e.review].join(' · '),
+    e.allowedActions && 'Actions ' + e.allowedActions.join(', '),
+    e.next,
+    e.error,
+    ...names
+      .filter((k) => !opts.section || opts.section === k)
+      .map((k) => '## ' + k + '\n' + sections[k]),
+    'End ' + ref,
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+export function present(out, opts) {
+  if (opts.view !== 'agent') return out
+  if (!out.events) {
+    if (out.runId && out.phases && ['begin', 'plan', 'decide', 'control'].includes(opts.name)) {
+      const { capabilities, phases, model, provider, mode, ready, runId, ...rest } = out
+      return {
+        ...rest,
+        ...(opts.name === 'begin' ? { runId, model, provider, mode } : {}),
+        ...(ready?.length ? { ready } : {}),
+        phases: phases
+          .filter((p) => !['ACCEPTED', 'SUPERSEDED', 'READY'].includes(p.state))
+          .map(({ id, state, delivery, error, allowedActions }) => ({
+            id,
+            state,
+            delivery,
+            error,
+            allowedActions,
+          })),
+      }
+    }
+    return out
+  }
+  const { events, ...header } = out
+  if (events.length) {
+    delete header.ackThrough
+    if (!header.active) delete header.active
+  }
+  return [
+    Object.values(header).some((x) => x != null) ? json(header) : '',
+    ...events.map((e) =>
+      ['review_ready', 'check_error'].includes(e.kind) ? renderEvent(e, opts) : json(e),
+    ),
+  ]
+    .filter(Boolean)
+    .join('\n')
+}

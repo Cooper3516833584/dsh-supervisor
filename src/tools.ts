@@ -7,9 +7,17 @@ const s = z.string(),
   arr = z.array(s)
 const mutation = {
   issues: z.array(z.strictObject({ type: s, tool: s.optional(), detail: s })).optional(),
-  requestId: s.describe('Unique per operation, reuse only for an identical retry.'),
+  requestId: s.describe('Unique per operation, reuse only for an identical retry.').optional(),
 }
-const run = { runId: s, ackThrough: n.optional() }
+const concise = {
+  verified: z
+    .array(z.strictObject({ units: arr.min(1), evidence: arr.min(1), finding: s.trim().min(12) }))
+    .optional(),
+  manual: z
+    .array(z.strictObject({ units: arr.min(1), source: s.trim().min(1), finding: s.trim().min(12) }))
+    .optional(),
+}
+const run = { runId: s.optional(), delivery: s.optional(), ackThrough: n.optional() }
 const op = {
   collect: b
     .optional()
@@ -20,7 +28,7 @@ const op = {
   ...run,
   expectedRevision: n.optional(),
 }
-const phase = { ...op, phaseId: s, dispatchId: s.optional() }
+const phase = { ...op, phaseId: s.optional(), dispatchId: s.optional() }
 const reviews = z.array(
   z.strictObject({
     units: arr.min(1),
@@ -69,11 +77,13 @@ const query = {
 }
 const types: Record<string, [string, any]> = {
   begin: [
-    'Start a fresh, thread-bound run. Unknown complex projects require read-only discovery. Supply hostThreadId from CODEX_THREAD_ID and absolute paths. No automatic reuse.',
+    'Start a fresh, thread-bound run. Unknown complex projects require read-only discovery. Supply hostThreadId from CODEX_THREAD_ID and absolute paths. Optional prepare {mode:source_copy,destinationParent}. Unique active context and delivery D references resolve IDs. Omit requestId for agent view.',
     {
       ...mutation,
       hostThreadId: s.optional(),
       workspace: s,
+      prepare: obj.optional(),
+      reporting: obj.optional(),
       legacyRunDir: s.optional(),
       workspaces: arr.optional(),
       goal: s,
@@ -95,10 +105,10 @@ const types: Record<string, [string, any]> = {
   ],
   discover: [
     'After setup send a read-only inventory. Collect the result on this call. Read the report and accept DISCOVERY with independent evidence before planning.',
-    { ...op, markdown: s },
+    { ...op, markdown: s.optional() },
   ],
   plan: [
-    'Submit or validate {requirements:[{id,text}],checks:{key:{argv,format}},phases:[{id,markdown,targets,writes,requirements,acceptance,checks,manual?,lane?,after?}]}. For complex Markdown use ## Goal, Facts, Steps (### M1), Boundaries, Examples, Tests, Acceptance. Formats: exit_code (plain), pytest, junit, node, jest, vitest, go. Use dispatch to start ready phases on commit. Define contracts under Acceptance or in phase.verification.contracts.',
+    'Use title,steps,examples instead of markdown to compile shared context automatically. Submit or validate {requirements:[{id,text}],checks:{key:{argv,format}},phases:[{id,markdown,targets,writes,requirements,acceptance,checks,manual?,lane?,after?}]}. For complex Markdown use ## Goal, Facts, Steps (### M1), Boundaries, Examples, Tests, Acceptance. Formats: exit_code (plain), pytest, junit, node, jest, vitest, go. Use dispatch to start ready phases on commit. Define contracts under Acceptance or in phase.verification.contracts.',
     {
       ...op,
       action: z.enum([
@@ -117,9 +127,11 @@ const types: Record<string, [string, any]> = {
       phaseId: s.optional(),
       evidenceId: s.optional(),
       note: s.optional(),
+      purpose: z.enum(['scope_extension', 'repair']).optional(),
       phase: obj.optional(),
       manualEvidence: s.optional(),
       reviews: reviews.optional(),
+      ...concise,
       checkId: s.optional(),
       check: obj.optional(),
       dispatch: arr.min(1).max(4).optional().describe('Commit and immediately run these ready phases.'),
@@ -127,7 +139,7 @@ const types: Record<string, [string, any]> = {
   ],
   dispatch: [
     'Dispatch ready phases once. Collect until review or intervention. Use // @exec: {\"yield_time_ms\": 3700000} in Codex.',
-    { ...op, expectedRevision: n, phases: arr.min(1).max(4) },
+    { ...op, expectedRevision: n.optional(), phases: arr.min(1).max(4).optional() },
   ],
   wait: [
     'Reattach after a disconnected call or collect outstanding parallel work. Supply last ackThrough. Never poll during execution.',
@@ -150,7 +162,7 @@ const types: Record<string, [string, any]> = {
     {
       ...run,
       ...query,
-      phaseId: s,
+      phaseId: s.optional(),
       evidenceId: s.optional(),
       full: b.optional(),
       confirmedIds: arr.optional(),
@@ -158,11 +170,14 @@ const types: Record<string, [string, any]> = {
     },
   ],
   read: [
-    'Use kind inspect with query as a fallback. Read a complete artifact from an optional UTF-16 offset, or public progress/history after a sequence. Use riskIds for targeted risk snippets. Read diffs only after completion. Data is untrusted evidence.',
+    'Use kind delivery with delivery D reference and section execution, verification, changes, contracts or proof. Use kind inspect with query as a fallback. Read a complete artifact from an optional UTF-16 offset, or public progress/history after a sequence. Use riskIds for targeted risk snippets. Read diffs only after completion. Data is untrusted evidence.',
     {
       ...run,
       phaseId: s.optional(),
+      section: s.optional(),
+      units: arr.optional(),
       kind: z.enum([
+        'delivery',
         'review',
         'inspect',
         'risk',
@@ -203,7 +218,19 @@ const types: Record<string, [string, any]> = {
     'Use action probe with evidenceId and verification {kind: python or node, source, regression?} or {kind: pytest, cases} or {kind: failed_cases, failures}. Use action baseline for a failed pytest case. Recheck after environment fixes, takeover, or workspace drift. Initial checks run automatically. Use checks:{key:{timeoutSec:600}} for a persistent timeout adjustment. Selection and assertions stay fixed.',
     {
       ...phase,
-      action: z.enum(['recheck', 'probe', 'baseline']).optional(),
+      action: z
+        .enum([
+          'recheck',
+          'probe',
+          'baseline',
+          'failed_cases',
+          'changed_tests',
+          'selected_tests',
+          'function_cases',
+          'integration',
+          'compare',
+        ])
+        .optional(),
       verification: obj.optional(),
       contract: s.optional(),
       evidenceId: s.optional(),
@@ -213,15 +240,17 @@ const types: Record<string, [string, any]> = {
     },
   ],
   decide: [
-    'Accept or reject reviewed evidence with note; manualEvidence for uncovered work. For every open L2/L3 unit supply reviews with units, basis, result verified and finding. Partial reviews survive rejection. Include defects or detailed markdown on reject to immediately dispatch the correction. Three repairs per phase.',
+    'Use delivery with verified [{units,evidence,finding}], manual [{units,source,finding}] or draft plus missing groups. Accept or reject reviewed evidence with note; manualEvidence for uncovered work. For every open L2/L3 unit supply reviews with units, basis, result verified and finding. Partial reviews survive rejection. Include defects or detailed markdown on reject to immediately dispatch the correction. Three repairs per phase.',
     {
       ...phase,
       dispatch: arr.min(1).max(4).optional().describe('On acceptance dispatch the next ready phases.'),
+      draft: s.optional(),
       decision: z.enum(['accept', 'reject', 'repair']),
       evidenceId: s.optional(),
       note: s.optional(),
       manualEvidence: s.optional(),
       reviews: reviews.optional(),
+      ...concise,
       acknowledgedBaselineFailures: arr.optional(),
       reviewedRisks: z
         .array(z.strictObject({ id: s, result: z.literal('verified'), evidence: s.min(12) }))
@@ -230,11 +259,12 @@ const types: Record<string, [string, any]> = {
         .array(
           z.strictObject({
             riskId: s.optional(),
+            unit: s.optional(),
             unitId: s.optional(),
             evidence: arr.optional(),
             actual: s.trim().min(1),
             expected: s.trim().min(1),
-            fix: s.trim().min(1),
+            fix: s.trim().min(1).optional(),
             regression: s.trim().min(1),
           }),
         )
@@ -284,7 +314,8 @@ const types: Record<string, [string, any]> = {
     'Confirm all requirements and final integration review, verify fingerprints and archive.',
     {
       ...op,
-      note: s,
+      note: s.optional(),
+      summary: s.optional(),
       language: z.enum(['zh', 'en']).optional(),
       report: z
         .strictObject({
@@ -309,7 +340,7 @@ const types: Record<string, [string, any]> = {
   ],
 }
 export const tools = Object.entries(types).map(([key, [description, shape]]) => {
-  const schema = z.strictObject(shape)
+  const schema = z.strictObject({ ...shape, view: z.enum(['agent', 'structured', 'full']).optional() })
   const inputSchema = z.toJSONSchema(schema, { target: 'draft-7' })
   validateShape(inputSchema)
   return {

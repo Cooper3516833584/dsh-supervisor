@@ -1,3 +1,4 @@
+import { issueHistory } from '../lifecycle/issues.mjs'
 import { netChanges } from '../persistence/changes.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -189,11 +190,29 @@ export function report(engine, r, lang = 'en', include) {
       history.temporary.length,
   )
 
+  const grouped = issueHistory(events, r.hostIssues)
+  save(path.join(r.dir, 'issue-history.json'), {
+    grouped,
+    events: issues.slice(1),
+    host: r.hostIssues || [],
+  })
+  const compact = [
+    issues[0],
+    ...grouped.map(
+      (x) =>
+        '- ' +
+        [x.id, x.category, x.phase, x.code, x.target, x.status, '×' + x.count, x.detail, x.outcome]
+          .filter(Boolean)
+          .join(' · '),
+    ),
+    ...new Set(issues.slice(1).filter((x) => !/^-\s+\d{4}-/.test(x))),
+    ...new Set(limits),
+  ]
   issues.push(...limits)
   const sectionsByName = {
     summary: lines,
     timeline,
-    issues,
+    issues: compact,
     repairs,
     limitations: limits,
     verification: checks,

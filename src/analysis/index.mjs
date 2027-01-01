@@ -65,7 +65,7 @@ export async function buildIndex(store, r, spec, after, raw) {
     if (!/\.(?:pyi?|[cm]?[jt]sx?|mdx?|json|ya?ml)(?:\.example)?$/i.test(file) || secret.test(file))
       continue
     try {
-      const key = sha('2.6.0:' + file + ':' + mark),
+      const key = sha('2.7.0:' + file + ':' + mark),
         f = path.join(dir, key + '.gz')
       const n = fs.lstatSync(path.join(spec.cwd, file)).size
       if (
@@ -114,5 +114,5 @@ export async function buildIndex(store, r, spec, after, raw) {
       if (safe(store.root, f)) track(store, r, name, 'index', fs.statSync(f).size)
     } catch {}
   }
-  return { entries, unavailable, diffs: result.diffs }
+  return { entries, unavailable, restricted: result.restricted || [], diffs: result.diffs }
 }

@@ -1,8 +1,35 @@
+# Structured planning
+
+For a requested source copy pass prepare {"mode":"source_copy","destinationParent":"/absolute/existing/parent","namePrefix":"work"} to dsh_begin. For a selected subtree use specified_copy and paths such as ["src","tests","package.json"]. Verify required inputs, inspect the exclusions manifest by artifact ID, and work only in the returned workspace. The copier excludes common credentials, databases, links, dependency and cache directories. Explicitly select trusted paths for a project with other sensitive data. Never use a copy without user authorization.
+
+For a unique run send a single dsh_plan call. Adapt the following design to the verified architecture. Supply precise steps including interfaces, data flow, transition order, adverse inputs, concurrency, recovery, observable effects, tests and invariants wherever relevant. Pass only verified fact IDs. Values in interfaces, constraints, examples, compatibility, failureBehavior, boundaries and tests are strings. A check key references independent verification. Keep worker self-checks distinct.
+
+```json
+{
+ "action":"submit","dispatch":["S1"],
+ "plan":{
+  "requirements":[{"id":"R","text":"Preserve explicit numeric zero when applying defaults."}],
+  "context":{"facts":[{"id":"F","text":"readLimit uses a truthiness fallback."}],"interfaces":["readLimit(options) returns a number."],"constraints":["Keep the public export."]},
+  "checks":{"unit":{"argv":["node","--test","test/options.test.js"],"format":"node"}},
+  "phases":[{
+   "id":"S1","title":"Correct the fallback in readLimit","facts":["F"],"requirements":["R"],
+   "targets":["src/options.js","test/options.test.js"],"writes":["src/options.js","test/options.test.js"],
+   "steps":["Add cases for absent, null, zero and positive values using the public export.","In readLimit default only nullish values to 8. Preserve validation before returning. Do not mutate options."],
+   "examples":["{} gives 8","{limit:0} gives 0","{limit:3} gives 3"],
+   "checks":["unit"],"acceptance":["All numeric inputs keep their value."],
+   "verification":{"contracts":[{"id":"C1","priority":"high","title":"Fallback","targets":["src/options.js::readLimit"],"invariants":["Zero is a valid limit."]}]}
+  }]
+ }
+}
+```
+
+Use the full Markdown form below when it expresses the design more precisely. IDs and explicit revisions remain available to structured clients.
+
 # Plan from evidence
 
 For discovery, request file and symbol locations, present behavior, callers, data contracts, configuration, tests, command lines, dependencies, risks, unresolved questions and a suggested decomposition. Ask for evidence separated from conjecture. Require a read-only inventory. Group related observations under relative paths. Cite paths and qualified symbols for each material finding. Do not request routine updates for a short inventory. Do not draft implementation phases until discovery is accepted.
 
-Call dsh_plan with action submit, runId, requestId, dispatch ["S1"] and a plan like the following. Omit dispatch only when staging the plan separately. The example uses one phase. Every requirement needs an owner. For large plans use create_draft with the requirements, checks and empty phases, then put_phase with one phase per request and commit. Validate without dispatch via validate. Revisions can replace only unsent phases. Preserve submitted order, check definitions and requirement IDs.
+Call dsh_plan with action submit, dispatch ["S1"] and a plan like the following. Omit dispatch only when staging the plan separately. The example uses one phase. Every requirement needs an owner. For large plans use create_draft with the requirements, checks and empty phases, then put_phase with one phase per request and commit. Validate without dispatch via validate. Revisions can replace only unsent phases. Preserve submitted order, check definitions and requirement IDs.
 
 ```json
 {

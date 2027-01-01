@@ -785,6 +785,9 @@ test('adaptive pytest baseline uses a fresh copy and needs acknowledgement', asy
   const ev = store.load(r.id, p.evidence)
   const d = ev.results[0].diagnosis
   assert.equal(d.cases[0].kind, 'EXISTING_FAILURE', JSON.stringify(d))
+  await call('review', { action: 'baseline', evidenceId: p.evidence })
+  assert.equal(p.stats.attempts.at(-1).reusedCurrent, true)
+  assert.equal(store.load(r.id, p.evidence).results[0].diagnosis.cases[0].kind, 'EXISTING_FAILURE')
   const a = {
     decision: 'accept',
     evidenceId: p.evidence,
@@ -921,5 +924,231 @@ test('failure ID selection runs the exact pytest case in isolation', async (t) =
       verification: { kind: 'failed_cases', failures: ['Fstale'] },
     }),
     /current failure/,
+  )
+})
+
+test('short delivery supports partial queries, exact replay, incomplete acceptance and retries', async (t) => {
+  const { r, e, dispatch, complete, store } = await setup(t, {
+    notificationMode: 'completion',
+    view: 'agent',
+  })
+  const cfg = structuredClone(plan)
+  const p = cfg.phases[0]
+  delete p.markdown
+  Object.assign(p, {
+    title: 'Evaluate zero',
+    steps: ['Implement both functions without side effects.'],
+    examples: ['first() and second() return zero'],
+    verification: {
+      contracts: ['first', 'second'].map((name, i) => ({
+        id: 'C' + i,
+        title: name,
+        targets: [name],
+        priority: 'critical',
+        invariants: ['Return zero'],
+      })),
+    },
+  })
+  const input = { action: 'submit', plan: cfg, requestId: uid() }
+  await e.handle('plan', input)
+  assert.equal((await e.handle('plan', input)).revision, 1)
+  assert.match(r.plan.phases[0].markdown, /### M1/)
+  await dispatch()
+  fs.writeFileSync(
+    path.join(r.workspace, 'a.js'),
+    'function first(){return 0}\nfunction second(){return 0}\n',
+  )
+  await complete()
+  const batch = await e.handle('wait', {})
+  const delivery = r.phases.A.deliveryRef
+  assert.ok(batch.endsWith('End ' + delivery))
+  const event = (await e.handle('read', { delivery, kind: 'delivery', view: 'full' })).events[0]
+  assert.equal(event.review.units.length, 2)
+  const result = await e.handle('inspect', {
+    delivery,
+    queries: [
+      { mode: 'symbol', symbol: 'first' },
+      { mode: 'symbol', symbol: 'absent' },
+    ],
+  })
+  assert.ok(result.results[0].value.length)
+  assert.equal(result.results[1].status, 'unresolved')
+  const finding = 'Returns zero without side effects.'
+  const [u, v] = event.units
+  const group = (x) => ({ units: [x.id], evidence: x.basis, finding })
+  const manual = (x) => ({ units: [x.id], source: 'a.js', finding })
+  const first = await e.handle('decide', {
+    delivery,
+    decision: 'accept',
+    verified: [group(u), group(v)],
+    manual: [manual(u)],
+  })
+  assert.deepEqual(first.retained, [u.id])
+  assert.equal(first.state, 'REVIEW_INCOMPLETE')
+  assert.equal(store.getEvents(r.id).length, 1)
+  const request = {
+    delivery,
+    decision: 'accept',
+    draft: first.draft,
+    verified: [group(v)],
+    manual: [manual(v)],
+  }
+  const out = await e.handle('decide', request)
+  assert.equal(out.state, 'FINAL_REVIEW')
+  assert.deepEqual(await e.handle('decide', request), JSON.parse(JSON.stringify(out)))
+  assert.equal(store.getEvents(r.id).length, 0)
+  const archived = await e.handle('finish', {
+    summary: 'Reviewed integration',
+    report: { include: ['issues'] },
+  })
+  assert.equal(archived.state, 'DONE')
+  assert.ok(fs.existsSync(path.join(archived.archive, 'issue-history.json')))
+})
+test('timeout retains independent evidence and repairs within the same phase', async (t) => {
+  const { r, e, call, dispatch, complete, settle } = await setup(t, { notificationMode: 'completion' })
+  const cfg = structuredClone(plan)
+  cfg.checks = { run: { argv: [process.execPath, 'a.js'], timeoutSec: 1 } }
+  cfg.phases[0].checks = ['run']
+  await call('plan', { action: 'submit', plan: cfg })
+  await dispatch()
+  const file = path.join(r.workspace, 'a.js')
+  fs.writeFileSync(file, 'setInterval(()=>{},1000)')
+  await complete()
+  const p = r.phases.A,
+    sid = p.sid
+  const batch = await e.handle('wait', { view: 'structured' })
+  const ev = batch.events[0]
+  assert.equal(ev.state, 'TIMEOUT')
+  assert.ok(ev.allowedActions.includes('reject') && !ev.allowedActions.includes('accept'))
+  await assert.rejects(
+    e.handle('decide', { delivery: ev.delivery, decision: 'accept', note: 'Do not accept' }),
+  )
+  const repair = {
+    delivery: ev.delivery,
+    decision: 'reject',
+    defects: [
+      {
+        actual: 'Node never exited',
+        expected: 'Exit after returning zero',
+        regression: 'Run a.js without timers',
+      },
+    ],
+  }
+  await e.handle('decide', repair)
+  await settle()
+  await e.handle('decide', repair)
+  assert.equal(p.sid, sid)
+  assert.equal(p.repairs, 1)
+  fs.writeFileSync(file, 'process.exit(0)')
+  await complete()
+  assert.equal(p.state, 'REVIEW')
+  assert.equal(p.stats.attempts.length, 2)
+  assert.ok(p.stats.attempts[0].durationMs >= 900)
+  await assert.rejects(e.handle('inspect', { delivery: ev.delivery, mode: 'delta' }), /Stale/)
+  assert.equal(
+    (await e.handle('read', { kind: 'delivery', delivery: ev.delivery, view: 'structured' })).events[0]
+      .state,
+    'TIMEOUT',
+  )
+})
+test('workspace drift blocks approval but preserves repairable evidence and a current view', async (t) => {
+  const { r, e, call, dispatch, complete } = await setup(t, { notificationMode: 'completion' })
+  const cfg = structuredClone(plan)
+  cfg.checks = {
+    write: { argv: [process.execPath, '-e', "require('fs').writeFileSync('a.js','changed')"] },
+  }
+  cfg.phases[0].checks = ['write']
+  await call('plan', { action: 'submit', plan: cfg })
+  await dispatch()
+  await complete()
+  const ev = e.batch(r)[0]
+  assert.equal(ev.state, 'CHECK_ERROR')
+  assert.equal(ev.completeness, 'partial')
+  assert.ok(ev.allowedActions.includes('reject'))
+  assert.equal((await call('inspect', { mode: 'source', file: 'a.js' })).results.length, 1)
+  await call('decide', {
+    decision: 'reject',
+    evidenceId: ev.evidenceId,
+    note: 'Test modified workspace',
+  })
+  assert.equal(r.phases.A.state, 'NEEDS_FIX')
+})
+test('explicit scope extension retains session without consuming a repair', async (t) => {
+  const { r, call, dispatch, complete, submit } = await setup(t, {
+    complexity: 'complex',
+    discovery: 'skip',
+    knownFacts: 'Verified targets',
+  })
+  await submit()
+  await dispatch()
+  await complete()
+  const a = r.phases.A
+  await call('plan', {
+    action: 'supersede',
+    purpose: 'scope_extension',
+    phase: { id: 'more', writes: ['b.js'], markdown: md + '\nAlso update b.js.' },
+    note: 'Include an additional documented target.',
+    expectedRevision: 1,
+    evidenceId: a.evidence,
+  })
+  await call('dispatch', { expectedRevision: 2, phases: ['more'] })
+  assert.equal(r.phases.more.sid, a.sid)
+  assert.equal(r.phases.more.repairs, 0)
+  await complete()
+})
+
+test('selected test evidence replays only its exact pytest case', async (t) => {
+  const { r, e, call, dispatch, complete } = await setup(t, { notificationMode: 'completion' })
+  fs.writeFileSync(
+    path.join(r.workspace, 'test_range.py'),
+    'def test_low():\n assert 1 < 2\ndef test_high():\n assert 3 > 2\n',
+  )
+  const cfg = structuredClone(plan)
+  cfg.checks = { unit: { argv: ['python', '-B', '-m', 'pytest', '-q'], format: 'pytest' } }
+  Object.assign(cfg.phases[0], {
+    checks: ['unit'],
+    verification: {
+      contracts: [
+        {
+          id: 'C1',
+          title: 'Order',
+          targets: ['test_range.py::test_low'],
+          invariants: ['Less than two'],
+        },
+      ],
+    },
+  })
+  await call('plan', { action: 'submit', plan: cfg })
+  await dispatch()
+  await complete()
+  const ev = (await e.handle('wait', { view: 'structured' })).events[0]
+  const entry = ev.units.find((u) => u.contract === 'C1')
+  assert.ok(entry.testEvidence)
+  const result = await e.handle('review', {
+    delivery: ev.delivery,
+    action: 'selected_tests',
+    verification: { ids: [entry.testEvidence] },
+  })
+  assert.ok(result.ok, JSON.stringify(result))
+  assert.equal(result.tests.length, 1)
+  assert.match(result.tests[0].id, /test_low/)
+})
+test('short acknowledgement does not consume an unrelated concurrent event', async (t) => {
+  const { e, r, store, dispatch, complete, submit } = await setup(t, { notificationMode: 'completion' })
+  await submit()
+  await dispatch()
+  await complete()
+  const q = store.log(r, { id: 'B', dispatch: uid() }, 'question', { key: 'other' })
+  const batch = await e.handle('wait', { view: 'structured' })
+  const delivery = batch.events.find((x) => x.phase === 'A').delivery
+  await e.handle('decide', {
+    delivery,
+    decision: 'accept',
+    note: 'Verified no edits',
+    manualEvidence: 'The workspace is unchanged.',
+  })
+  assert.deepEqual(
+    store.getEvents(r.id).map((x) => x.seq),
+    [q],
   )
 })

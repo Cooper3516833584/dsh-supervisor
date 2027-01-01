@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execute, fingerprint, within } from '../checks.mjs'
 import { content, safe, scrub } from '../cache.mjs'
 import { need } from '../dsh/util.mjs'
-import { caseInfo } from '../diagnostics.mjs'
+import { failureIdentity } from './identity.mjs'
 
 const hash = (b) => createHash('sha256').update(b).digest('hex')
 const modes = ['off', 'always', 'focused', 'on_failure', 'adaptive']
@@ -73,7 +73,8 @@ async function disposable(engine, r, spec, files, blobs, fn) {
   }
 }
 function selector(id, files, cwd) {
-  const [module, name] = id.split('::')
+  const [module, ...rest] = id.split('::')
+  const name = rest.join('::')
   if (!module || !name) return
   const prefix = cwd && cwd !== '.' ? cwd.replaceAll('\\', '/').replace(/\/$/, '') + '/' : ''
   const matches = []
@@ -92,13 +93,6 @@ function selector(id, files, cwd) {
   if (matches.length === 1 && !matches[0].selector.startsWith('-')) return matches[0]
 }
 import { pytestRunner } from './command.mjs'
-function normalized(c, dir) {
-  return caseInfo(
-    c.id,
-    c.status,
-    c.detail?.replaceAll(dir, '<root>').replaceAll(dir.replaceAll('\\', '/'), '<root>'),
-  ).fingerprint
-}
 export async function replay(engine, r, p, spec, e, plan, force = false) {
   const { files, blobs } = original(engine, r, p, spec)
   const items = []
@@ -115,7 +109,27 @@ export async function replay(engine, r, p, spec, e, plan, force = false) {
       !res.matched
     )
       continue
-    const failures = res.diagnosis.cases.filter((x) => x.kind === 'NO_BASELINE')
+    const failures = res.diagnosis.cases.filter(
+      (x) =>
+        x.kind === 'NO_BASELINE' ||
+        (force &&
+          [
+            'CHANGED_FAILURE',
+            'BASELINE_UNAVAILABLE',
+            'UNKNOWN',
+            'EXISTING_FAILURE',
+            'NEW_REGRESSION',
+          ].includes(x.kind)),
+    )
+    if (force) {
+      delete res.diagnosis.baseline
+      for (const x of failures) {
+        delete x.reproduced
+        delete x.baselineId
+        delete x.comparison
+        x.kind = 'NO_BASELINE'
+      }
+    }
     if (!failures.length) continue
     const nodes = []
     for (const x of failures) {
@@ -161,12 +175,13 @@ export async function replay(engine, r, p, spec, e, plan, force = false) {
         for (const [i, { x }] of nodes.entries()) {
           const before = matches[i][0]
           x.baseline = before.status
+          x.comparison = { before: failureIdentity(before, work), current: failureIdentity(x, spec.cwd) }
           x.kind =
             before.status === 'passed'
               ? 'NEW_REGRESSION'
               : before.status !== 'failed'
                 ? 'UNKNOWN'
-                : before.detail && x.detail && normalized(before, work) === normalized(x, spec.cwd)
+                : before.detail && x.detail && x.comparison.before.hash === x.comparison.current.hash
                   ? 'EXISTING_FAILURE'
                   : 'CHANGED_FAILURE'
           if (x.kind === 'EXISTING_FAILURE') {
@@ -241,6 +256,53 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
   if (v && Object.hasOwn(aliases, v.kind)) {
     if (v.kind.endsWith('_comparison') || v.kind.endsWith('_confirmation')) v.regression = true
     v.kind = aliases[v.kind]
+  }
+  if (v?.kind === 'function_cases') {
+    need(
+      typeof v.target === 'string' &&
+        /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(v.target) &&
+        Array.isArray(v.cases) &&
+        v.cases.length &&
+        v.cases.every((c) => c && Array.isArray(c.args || []) && Object.hasOwn(c, 'expected')),
+      'Supply module.function and cases with args and expected',
+    )
+    const payload = JSON.stringify({ target: v.target, cases: v.cases })
+    v.source = [
+      'import asyncio,importlib,inspect,json',
+      'd=json.loads(' + JSON.stringify(payload) + ')',
+      'm,_,k=d["target"].rpartition(".")',
+      'f=getattr(importlib.import_module(m),k)',
+      'for i,c in enumerate(d["cases"]):',
+      ' x=f(*c.get("args",[]),**c.get("kwargs",{}))',
+      ' if inspect.isawaitable(x): x=asyncio.run(x)',
+      ' if x!=c["expected"] or isinstance(x,bool)!=isinstance(c["expected"],bool): raise AssertionError((i,x,c["expected"]))',
+    ].join('\n')
+    v.kind = 'python'
+    delete v.cases
+  }
+  if (v?.kind === 'selected_tests') {
+    const review = engine.store.load(r.id, p.reviewId)
+    need(
+      Array.isArray(v.ids) &&
+        v.ids.length &&
+        v.ids.every((id) => id.startsWith('T') && review.evidence[id]?.cases),
+      'Use current T evidence IDs',
+    )
+    const ids = [...new Set(v.ids.flatMap((id) => review.evidence[id].cases.map((c) => c[0])))]
+    const matches = e.results.filter(
+      (x) =>
+        r.plan.checks[x.key]?.format === 'pytest' &&
+        ids.every((id) => x.tests?.cases?.some((c) => c.id === id)),
+    )
+    need(ids.length && matches.length === 1, 'Use unambiguous executed pytest cases')
+    const manifest = engine.store.load(r.id, review.snapshotId)
+    v.checkKey = matches[0].key
+    const paths = ids.map((id) => selector(id, manifest, r.plan.checks[v.checkKey].cwd))
+    need(paths.every(Boolean), 'Ambiguous selected test paths')
+    v.kind = 'pytest'
+    v.cases = paths.map((x) => x.file)
+    v.selectors = paths.map((x) => x.selector)
+    v.expectedIds = ids
   }
   if (v?.kind === 'changed_tests') {
     v.kind = 'pytest'
@@ -363,6 +425,8 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
     ),
     replayed: rerunning,
     id: 'P' + randomUUID(),
+    probeHash: fingerprint([a.contract, v]),
+    snapshot: e.fingerprint,
     contract: a.contract,
     evidenceId: p.evidence,
     kind: v.kind,

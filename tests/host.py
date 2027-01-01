@@ -3,7 +3,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json,os,shutil,subprocess,threading,uuid,sys,tempfile
 repo=Path(__file__).resolve().parent.parent
-temp=Path(tempfile.mkdtemp(prefix='host26-',dir=os.getenv('DSH_TEST_ROOT')))
+temp=Path(tempfile.mkdtemp(prefix='host27-',dir=os.getenv('DSH_TEST_ROOT')))
 home=temp/'codex'
 work=temp/'work'
 for d in [home,work,temp/'dsh',temp/'bench']:d.mkdir()
@@ -21,43 +21,47 @@ host_id=None
 def fixture():
  run={}
  def call(tool,**args):
-  data={**run,**args}
-  if tool not in ['inspect','status','read','compare','usage','wait','storage']: data.update(requestId=uuid.uuid4().hex)
+  data={**args}
+  if tool=='usage':data.update(run)
   result=yield tool,data
-  if 'ackThrough' in result:run.update(ackThrough=result['ackThrough'])
   return result
  assert bound.wait(20) and host_id
  assert (yield from call('status',hostThreadId=host_id))['thread']==host_id
  assert (yield from call('compare',baseline='pure',candidate='delegated'))['comparable']
  yield from call('storage',action='stats')
- start=yield from call('begin',workspace=str(work),goal='Exercise the local fixture in this directory only.',complexity='simple',discovery='required')
+ start=yield from call('begin',view='structured',workspace=str(work),goal='Exercise the local fixture in this directory only.',complexity='simple',discovery='required')
  run['runId']=start['runId']
- assert start['version']=='2.6.0'
- inv=yield from call('discover',markdown='Check hello.py in this read-only workspace. Report facts only.')
- yield from call('decide',phaseId='DISCOVERY',decision='accept',note='Read-only inventory verified.',manualEvidence='No changes in source.',evidenceId=inv['events'][0]['evidenceId'])
- plan={'requirements':[{'id':'R','text':'Check greeting'}],'phases':[{'id':'A','markdown':'ASK_FIRST. Ask a question about the fixture and report. Do not edit hello.py or any other files.','targets':['hello.py'],'writes':[],'requirements':['R'],'acceptance':['Read-only verification'],'manual':'Inspect greeting and run a probe.', 'verification':{'contracts':[{'id':'C01','priority':'critical','title':'Greeting','targets':['hello.py::greeting'],'invariants':['Return hello.']}] }}]}
+ assert start['version']=='2.7.0'
+ inv=yield from call('discover')
+ yield from call('decide',delivery=inv['events'][0]['delivery'],decision='accept',note='Read-only inventory verified.',manualEvidence='No changes in source.',)
+ plan={'requirements':[{'id':'R','text':'Check greeting'}],'phases':[{'id':'A','title':'Check greeting','steps':['ASK_FIRST. Ask a question about the fixture and report. Do not edit files.'],'examples':['greeting() returns hello'],'targets':['hello.py'],'writes':[],'requirements':['R'],'acceptance':['Read-only verification'],'manual':'Inspect greeting and run a probe.', 'verification':{'contracts':[{'id':'C01','priority':'critical','title':'Greeting','targets':['hello.py::greeting'],'invariants':['Return hello.']}] }}]}
  yield from call('plan',action='submit',plan=plan)
  yield from call('control',phaseId='A',action='pause')
  yield from call('control',phaseId='A',action='resume',note='Setup reconciled',reconciled=True)
- yield from call('dispatch',expectedRevision=1,phases=['A'],collect=False)
+ yield from call('dispatch',collect=False)
  batch=yield from call('wait',timeoutSec=90)
  question=next(e for e in batch['events'] if e['kind']=='question')
- batch=yield from call('respond',phaseId='A',action='answer',key=question['key'],result={'answers':[{'id':'color','selected':['blue']}]})
+ batch=yield from call('respond',delivery=question['delivery'],action='answer',result={'answers':[{'id':'color','selected':['blue']}]})
  ev=next(e for e in batch['events'] if e['kind']=='review_ready')
- phase={'phaseId':'A','evidenceId':ev['evidenceId']}
+ phase={'delivery':ev['delivery']}
+ rendered=yield from call('read',**phase,kind='delivery',view='agent',section='contracts')
+ assert 'Return hello.' in rendered and 'End '+ev['delivery'] in rendered
  query={'mode':'source','file':'hello.py','ranges':[{'start':1,'end':2}]}
  unit=next(u for u in ev['units'] if u['contract']=='C01')
  result=yield from call('inspect',**phase,queries=[query,{'mode':'symbol','symbol':'greeting'},{'mode':'contract','contract':'C01'},{'mode':'proof','ids':unit['basis']}])
  assert unit['basis'][0] in result['data'] and 'Return hello.' in dumps(result['results'])
  assert 'return ' in dumps(result['data'])
- fallback=yield from call('read',phaseId='A',kind='inspect',query=query)
+ fallback=yield from call('read',**phase,kind='inspect',query=query)
  assert 'return ' in dumps(fallback['data'])
- probe=yield from call('review',**phase,action='probe',contract='C01',verification={'kind':'python','source':'from hello import greeting\nassert greeting()=="hello"'})
+ probe=yield from call('review',**phase,action='function_cases',contract='C01',verification={'target':'hello.greeting','cases':[{'args':[],'expected':'hello'}]})
  assert probe['ok']
- yield from call('decide',**phase,decision='accept',reviews=[dict(units=[unit['id']],result='verified',basis=[probe['id']],finding='The greeting returned hello in an isolated Python test.')],note='Greeting verified',manualEvidence='Source and independent assertion matched.')
+ yield from call('decide',**phase,decision='accept',verified=[dict(units=[unit['id']],evidence=[probe['id']],finding='The greeting returned hello in an isolated Python test.')],note='Greeting verified',manualEvidence='Source and independent assertion matched.')
  assert (yield from call('finish',note='Verified on an isolated fixture.'))['state']=='DONE'
  assert 'measurementStatus' in (yield from call('usage'))
 
+def parse(raw):
+ if raw.lstrip().startswith('# D') or '\n# D' in raw:return raw
+ return json.loads(raw)
 tools={}
 done=[]
 gen=fixture()
@@ -82,12 +86,12 @@ class Handler(BaseHTTPRequestHandler):
     out=next(x for x in reversed(body['input']) if x.get('call_id')==last and 'output' in x)['output']
     if code_mode:
      raw=out if isinstance(out,str) else out[-1]['text']
-     value=json.loads(raw.split('RESULT=',1)[-1].strip())
+     value=parse(raw.split('RESULT=',1)[-1].strip())
      if last=='call_list':
       for key in value:tools[key.split('__')[-1]]={'name':key}
       print('Code Mode names',list(tools),flush=True)
       value=None
-    else:value=json.loads(out[-1]['text'] if isinstance(out,list) else out)
+    else:value=parse(out[-1]['text'] if isinstance(out,list) else out)
     assert not value or 'error' not in value,str(value)[:300]
    else:value=None
    try:

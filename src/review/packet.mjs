@@ -28,7 +28,7 @@ export function packet(review, index, r) {
     const targets = review.contracts.find((c) => c.id === u.contract)?.targets || []
     const specific = new Set(u.roots.filter((k) => targets.some((t) => k === t || k.endsWith('::' + t))))
     const linked = new Set(
-      [...u.guards, ...u.effects, ...u.assertions]
+      [...u.guards, ...(u.controls || []), ...u.effects, ...u.assertions]
         .filter(([k, l]) => specific.has(k) || pivots.has(k.split('::')[0] + ':' + l))
         .map(([k, l]) => k.split('::')[0] + ':' + l),
     )
@@ -53,6 +53,15 @@ export function packet(review, index, r) {
     const row = {
       id: u.id,
       title: u.title,
+      invariant: u.invariant,
+      retained: u.retained,
+      disposition: u.disposition,
+      suggestion:
+        u.status === 'TESTED' && !u.unresolved.length
+          ? undefined
+          : u.cases.length
+            ? 'Inspect assertions and unresolved paths or verify selected_tests'
+            : 'Check the path with a targeted probe or scoped manual finding',
       contract: u.contract,
       level: u.level,
       signals: u.signals,
@@ -73,7 +82,17 @@ export function packet(review, index, r) {
     }
     if (!u.inherited) units.push(row)
   }
-  return { units, proof, inheritedUnits, analysisGaps: index.unavailable, analysisError: index.error }
+  return {
+    units,
+    proof,
+    inheritedUnits,
+    gapDetails: index.unavailable.map((file) => [
+      file,
+      index.restricted?.includes(file) ? 'RESTRICTED' : 'UNAVAILABLE',
+    ]),
+    analysisGaps: index.unavailable,
+    analysisError: index.error,
+  }
 }
 export function publicView(text, discovery) {
   if (typeof text !== 'string') return text

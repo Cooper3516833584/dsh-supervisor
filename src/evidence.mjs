@@ -135,7 +135,8 @@ export async function enrich(store, r, p, spec, e) {
   }
   review.snapshotId = store.put(r, p, 'manifests', after)
   const packet = assemble(r, p, spec, e, review, index, after, raw)
-  if (p.id === 'DISCOVERY') packet.inventory = inventory(store.load(r.id, p.report), index.entries)
+  if (p.id === 'DISCOVERY')
+    packet.inventory = inventory(store.load(r.id, p.report), index.entries, index)
   if (index.error || index.unavailable.some((f) => changedSet.has(f))) e.manual = true
   p.reviewId = e.reviewId = store.put(r, p, 'review', review)
   const metrics = (r.reviewMetrics ??= {})
