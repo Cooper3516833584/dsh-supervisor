@@ -1,12 +1,14 @@
 # Short decisions
 
-A unit with behavior gaps requires a related manual source finding addressing the gaps or passing probes for all its gap IDs. Include the same unit in verified with linked evidence. A test count alone never resolves a gap. Keep the same decision and delivery when resuming an incomplete draft. Submit only corrections and the draft ID.
+Prefer verified groups such as {"units":["U1"],"finding":"The isolated lookup returned zero and defaulted null."}. Omit evidence to link inspected implementation and test evidence or current matching probes. Include source in that same group for scoped manual verification, for example "src/options.js:18". Give a specific finding about the observed behavior. Each gap needs a scoped finding or a passing probe targeting that gap. Confirm the absence of every forbidden effect independently. A metadata index alone is insufficient.
+
+Explicit IDs remain available. On REVIEW_INCOMPLETE, invalid lists rejected IDs and their owners. The bundle field points to the unit itself. Preserve the draft, decision and delivery. Submit only corrected groups. Unknown or stale evidence cannot pass. Check ignoredEvidence for redundant cross-unit child references.
 
 When authorized extra files are necessary, use dsh_plan with action supersede, the current delivery, inherit set to the predecessor phase ID, exact additionalTargets, remainingWork instructions and optional preserve unit IDs. The successor inherits the original brief, scope, checks and repair count. Verify the added scope before dispatch.
 
 Use the current D reference. Send verified groups with a concise finding and evidence for every listed unit. For example, after independently checking a contract probe, send {"delivery":"D9","decision":"accept","verified":[{"units":["U1"],"evidence":["P1"],"finding":"The isolated check preserved zero and defaulted null."}]}. Substitute real references. Supply manualEvidence for uncovered scope. A critical unit needs targeted evidence, linked inspected implementation and executed tests, or a scoped manual record such as {"units":["U1"],"source":"src/options.js:18","finding":"Null is handled before returning the validated numeric value."} inside manual. A global note cannot clear multiple critical units.
 
-On REVIEW_INCOMPLETE submit decision accept with delivery, draft and corrected groups. Review the retained list. A new evidence revision invalidates the draft. On rejection send defects with unit, actual, expected, regression, optional evidence and fix. Include all unaffected verified groups. For a scope-only addition use purpose scope_extension. Keep the original review open if a requirement is unresolved. Explicit client fields are shown below.
+Review the retained list. A new evidence revision invalidates the draft. On rejection send defects with unit, actual, expected, regression, optional evidence and fix. Include all unaffected verified groups. For a scope-only addition use purpose scope_extension. Keep the original review open if a requirement is unresolved. Explicit client fields are shown below.
 
 # Verification and repair
 

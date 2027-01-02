@@ -1,3 +1,4 @@
+import { proofIndex } from './index.mjs'
 import { sourceId } from './canonical.mjs'
 import { buildIndex, verified } from '../analysis/index.mjs'
 import { graph } from './units.mjs'
@@ -80,7 +81,9 @@ export async function inspect(engine, r, p, a) {
         )
       if (q.contract) need(units.length, 'Unknown contract')
       let value
-      if (mode === 'failure_identity')
+      if (mode === 'proof_index') {
+        value = proofIndex(review, units, q, p)
+      } else if (mode === 'failure_identity')
         value = review.diagnostics
           .flatMap((x) => x.cases)
           .filter((x) => !q.ids || q.ids.includes(x.failureId))
@@ -173,7 +176,18 @@ export async function inspect(engine, r, p, a) {
           if (entry.refs) for (const child of entry.refs) visit(child)
           return id
         }
-        value = q.ids.map(visit)
+        // Preserve structured clients. Agent bundle requests are metadata-only
+        // unless the caller explicitly requests recursive content.
+        const bundles = q.ids.filter(
+          (id) => review.evidence[id]?.refs && !a.full && (a.view || r.view) === 'agent',
+        )
+        if (bundles.length) {
+          value = {
+            index: proofIndex(review, units, { ...q, ids: bundles }, p),
+            selected: q.ids.filter((id) => !bundles.includes(id)).map(visit),
+            expand: 'Use proof with selected IDs or full true for all descendants.',
+          }
+        } else value = q.ids.map(visit)
       } else if (mode === 'unknowns') {
         const refs = new Set(q.symbol ? [q.symbol] : units.flatMap((u) => u.roots))
         value = Object.entries(review.unknowns || {})
@@ -266,7 +280,9 @@ export async function inspect(engine, r, p, a) {
         }
       else if (q.symbol || ['symbol', 'callers', 'callees'].includes(mode)) {
         if (!g) g = graph((await buildIndex(store, r, spec, manifest, new Map())).entries, r.analysis)
-        const ids = q.symbol ? g.resolve(q.symbol) : units.flatMap((x) => x.roots)
+        const ids = (q.symbol ? g.resolve(q.symbol) : units.flatMap((x) => x.roots)).filter(
+          (id) => !q.file || id.split('::')[0] === q.file,
+        )
         need(ids.length, 'Symbol unresolved. Use search or source.')
         if (mode === 'callers' || mode === 'callees') {
           value = g.edges.filter((x) => ids.includes(mode === 'callers' ? x.to : x.from))

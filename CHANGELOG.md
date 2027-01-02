@@ -1,3 +1,11 @@
+# 2.10.0
+
+- Index proof bundles in agent view, preserve explicit expansion and structured clients, and resolve file-qualified symbol queries.
+- Link current evidence, identify invalid references and owners, preserve checkpoints and provide test deltas and prior findings after repairs.
+- Group repeated diagnostics and unresolved sites, and include separate section and unit integrity receipts.
+- Expand workspace contract globs, separate milestone self-checks from independent checks, isolate worker temporary files and check negative assertions per effect.
+- Check optional final deliverables against the verified main workspace before closing. Exercise new paths with the real Codex tool router.
+
 # 2.9.0
 
 - Decouple request IDs from agent rendering. JSON clients must explicitly select structured view. Preserve full archived evidence and enable targeted recovery.

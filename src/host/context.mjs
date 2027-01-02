@@ -117,7 +117,8 @@ export function resolveRequest(engine, name, input) {
           ...a.verified.map((x) => ({
             units: x.units,
             result: 'verified',
-            basis: x.evidence,
+            basis: x.evidence || [],
+            autoLink: !x.evidence,
             finding: x.finding,
           })),
         ]

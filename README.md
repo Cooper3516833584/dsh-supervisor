@@ -1,6 +1,12 @@
-# DSH Supervisor 2.9
+# DSH Supervisor 2.10
 
 A local stdio MCP server and English agent skill. Delegate discovery and implementation to DeepSeek Harness (DSH), supervise public milestones, then independently review each completed phase. The default route is official deepseek-flash. Use a current Node 24 installation (minimum 22.13) and an installed DSH with its SDK profile.
+
+## Focused acceptance
+
+In agent view dsh_inspect proof_index returns locations, test counts and gaps without loading source into the host. Select sites, cases, roots, gaps or prior for detail. A bundle in proof returns the index by default. Use full true for recursive expansion. Individual source and test IDs remain directly readable. Structured clients keep the earlier behavior.
+
+Verified groups can omit evidence IDs when supported by inspected source, scoped manual findings or current targeted probes. The server checks each unit independently. Test-only changes expose changed inputs for renewed review. Section and unit receipts support selective recovery. Use dsh_finish deliverables to require specific files in the accepted workspace snapshot.
 
 ## Short workflow
 

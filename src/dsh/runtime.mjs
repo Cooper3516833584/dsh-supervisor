@@ -73,7 +73,21 @@ export class Dsh {
       env[this.route.credentialEnv] = unlock(this.route)
       delete env.DSH_CONFIG
     }
-    const proc = (this.proc = launch(args, { cwd: this.cwd, env, windowsHide: true }))
+    const scratch = fs.mkdtempSync(path.join(this.dir, 'worker-tmp-'))
+    for (const k of Object.keys(env))
+      if (/^(temp|tmp|tmpdir|pythondontwritebytecode)$/i.test(k)) delete env[k]
+    Object.assign(env, { TEMP: scratch, TMP: scratch, TMPDIR: scratch, PYTHONDONTWRITEBYTECODE: '1' })
+    const dispose = () => {
+      fs.rm(scratch, { recursive: true, force: true, maxRetries: 3 }, () => {})
+    }
+    let proc
+    try {
+      proc = this.proc = launch(args, { cwd: this.cwd, env, windowsHide: true })
+    } catch (err) {
+      dispose()
+      throw err
+    }
+    proc.once('close', dispose)
     this.exited = new Promise((resolve) =>
       proc.once('close', (code) => {
         this.fail(Error('dsh exited ' + code + ' (check SDK profile and route)'))

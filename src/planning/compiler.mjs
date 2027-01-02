@@ -25,7 +25,29 @@ export function compile(plan, p, r) {
   const steps = p.steps.map((x, i) => {
     const instruction = typeof x === 'string' ? x : x.instruction
     need(instruction?.trim(), 'Supply a concrete step')
-    return '### M' + (i + 1) + ' ' + (x.title || 'Implementation') + '\n' + instruction
+    const checks = x.checks ?? [],
+      self = x.selfChecks ?? []
+    for (const [key, keys] of [
+      ['checks', checks],
+      ['selfChecks', self],
+    ]) {
+      need(
+        Array.isArray(keys) &&
+          keys.every((k) => typeof k === 'string' && Object.hasOwn(plan[key] || {}, k)),
+        'Unknown milestone ' + key + ' in M' + (i + 1),
+      )
+      if (keys.length) p[key] = [...new Set([...(p[key] || []), ...keys])]
+    }
+    return [
+      '### M' + (i + 1) + ' ' + (x.title || 'Implementation'),
+      instruction,
+      self.length &&
+        'Run these self-checks before continuing. Fix failures within scope. ' +
+          JSON.stringify(self.map((k) => plan.selfChecks[k].argv)),
+      checks.length && 'Supervisor checks at integrated handoff: ' + checks.join(', '),
+    ]
+      .filter(Boolean)
+      .join('\n')
   })
   const req = plan.requirements
     .filter((q) => p.requirements?.includes(q.id))

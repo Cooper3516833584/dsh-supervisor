@@ -17,7 +17,7 @@ Use the default agent view, including with requestId. Reserve structured for JSO
 
 Review the public planning facts once. Reuse verified facts by ID and inspect only consequential uncertainties. Coordinate baselines through plan checks (pytest baselineMode adaptive or always). Finish external checks before submitting or changing the workspace. A reference match establishes location only. Verify important claims through dsh_inspect. Use dsh_read kind facts for sources and related claims. Address conflicts before relying on them.
 
-Prefer one dsh_plan submit with discoveryReview, a [structured plan](references/planning.md) and dispatch. Supply concrete interfaces, ordered edits, state transitions, compatibility, error handling, boundaries, examples, tests and observable effects. Share confirmed facts by ID. Use one phase for simple work and separate independently reviewable stages for complex work. Run up to four independent workspaces concurrently.
+Prefer one dsh_plan submit with discoveryReview, a [structured plan](references/planning.md) and dispatch. Supply concrete interfaces, ordered edits, state transitions, compatibility, error handling, boundaries, examples, tests and observable effects. Share confirmed facts by ID. Use ordered milestones with explicit checks inside one phase for coupled changes. Split phases at independent review boundaries. Run up to four independent workspaces concurrently.
 
 ## Execution
 
@@ -33,12 +33,12 @@ If the host yields a running cell, wait on that same cell with the longest suppo
 
 ## Acceptance and repair
 
-Check the End marker for each delivery. The source index lists deferred excerpts. Expand relevant proof with dsh_read kind delivery, section proof and units or file. Use the current source location after a move. Recover missing sections with dsh_read resume_delivery. A delivered reference never establishes approval. Review pending units, changed behavior and regressions. Check alternate entries, identity resolution, policy before effects, failure paths and negative assertions even after green tests.
+Check sections, units and End markers. If the host omits content, recover only missing sections or units with dsh_read resume_delivery. Review every pending obligation, failure and gap. Check alternate entries, identity, policy before effects, compatibility and negative assertions per forbidden effect. Green tests alone cannot establish coverage.
 
-Batch [targeted inspection](references/inspection.md). Resolve gaps with [independent probes](references/verification.md) or scoped source findings. Use shell for unsupported verification, external integration or takeover. Expand original evidence whenever needed.
+Batch [targeted inspection](references/inspection.md). Use proof_index for missing locations, include sites, cases or prior as needed. Inspect relevant source and assertions directly. Use [independent probes](references/verification.md) for unresolved behavior. Prefer scoped queries over broad source dumps. Read full evidence whenever needed. Use shell for unsupported checks, integration or takeover.
 
-Use dsh_decide with the delivery and [verified findings](references/review.md). Include all independently verified groups in the same rejection as the defects. Each verified group takes units, evidence, finding and optional source for scoped manual verification. For long reviews save completed groups once with dsh_review action checkpoint. Skip inherited groups unless their assumptions changed. For REVIEW_INCOMPLETE return the draft and only the missing corrections. After three failed repairs take over just the affected phase and recheck it.
+Send dsh_decide with delivery and [verified](references/review.md) groups of units and a concrete finding. Evidence IDs link automatically. For manual verification add source (file:line) and address all gaps. Group only shared conclusions. Include verified groups with defects on reject. Checkpoint completed groups once during long reviews. Recheck changed inputs and regressions. Prior findings guide review only. Skip inherited units unless assumptions changed. On REVIEW_INCOMPLETE send the draft and corrections only. After three failed repairs take over just the affected phase and recheck it.
 
 ## Finish
 
-Check integration and remaining limitations. Use dsh_finish with a summary and any requested [report](references/reporting.md). Report outcomes, independent checks and unresolved risks concisely. Preserve all evidence needed for a sound decision.
+Complete final files and configuration before integration checks. Use dsh_finish with summary, required deliverables and any requested [report](references/reporting.md). Later edits require fresh verification. Report outcomes, independent checks and residual risks concisely.

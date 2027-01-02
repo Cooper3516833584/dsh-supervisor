@@ -1,3 +1,4 @@
+import { validateTargets } from './review/contracts.mjs'
 import { preflight } from './verification/command.mjs'
 import { actions, outcome, removable } from './lifecycle/states.mjs'
 import { readFacts, confirmedFacts } from './planning/facts.mjs'
@@ -242,7 +243,7 @@ export class Engine extends Events {
     this.emit(r, undefined, 'created', {}, false)
     return {
       ...this.status(r),
-      version: '2.9.0',
+      version: '2.10.0',
       fresh: true,
       taskId: r.taskId,
       prepared: copy
@@ -432,6 +433,7 @@ export class Engine extends Events {
       ? await baseline(r.dir, r.plan, spec, scan)
       : await scan()
     if (!active()) return
+    validateTargets(spec, snap)
     if (p.id !== 'DISCOVERY') checkBaseline(r.dir, r.plan, spec, snap)
     r.snapshotPolicy = {
       maxSnapshotFileMB: this.ctx.config.storage?.maxSnapshotFileMB,
@@ -946,8 +948,19 @@ export class Engine extends Events {
     } else throw Error('Unknown decision')
     // Never inherit a finding on a defect target. Unchanged findings already
     // included by approve carry their original version, including across transfers.
-    p.failedUnits = (a.defects || []).map((x: Obj) => x.unitId).filter(Boolean)
     delete p.checkpoints
+    const reviewed = this.store.load(r.id, p.reviewId)
+    const history: Obj = {}
+    p.failedUnits = []
+    for (const u of reviewed.units || []) {
+      if (a.defects?.some((d: Obj) => d.unitId === u.id || (d.riskId && u.risks.includes(d.riskId)))) {
+        p.failedUnits.push(u.id)
+        continue
+      }
+      const past = p.unitReviews?.[u.id] || p.findingHistory?.[u.id]
+      if (!verified[u.id] && past) history[u.id] = past
+    }
+    p.findingHistory = history
     p.unitReviews = verified
     delete p.reviewDraft
     this.emit(
@@ -1168,6 +1181,7 @@ export class Engine extends Events {
       r.plan && this.phases(r).every((p) => resolved(r, p)) && a.note?.trim(),
       'Complete all phases and supply final integration review',
     )
+    const required = new Set<string>(a.deliverables || [])
     const latest = new Map<string, Obj>()
     for (const p of Object.values<Obj>(r.phases)
       .filter(confirmed)
@@ -1176,15 +1190,24 @@ export class Engine extends Events {
     for (const [cwd, p] of latest) {
       const spec = this.spec(r, p)
       const e = this.store.load(r.id, p.evidence)
+      const finalManifest = await this.scan(p, spec)
+      if (cwd === r.workspace)
+        for (const file of required) if (Object.hasOwn(finalManifest, file)) required.delete(file)
       need(
-        e.fingerprint === fingerprint(await this.scan(p, spec)),
+        e.fingerprint === fingerprint(finalManifest),
         'Final workspace changed. Reopen the affected last phase.',
       )
     }
+    need(
+      !required.size,
+      'Missing or untracked final deliverables: ' +
+        [...required].join(', ') +
+        '. Reopen the phase and recheck before finishing.',
+    )
     const verifiedSource = r.copyId ? verifySource(this.store.load(r.id, r.copyId)) : undefined
     await this.pool.sweep(r.dir)
     r.closed = Date.now()
-    this.emit(r, undefined, 'finished', { note: a.note }, false)
+    this.emit(r, undefined, 'finished', { note: a.note, deliverables: a.deliverables }, false)
     maintain(this)
     save(join(r.dir, 'metrics.json'), this.metrics(r))
     try {
@@ -1228,6 +1251,8 @@ export class Engine extends Events {
     save(join(r.dir, 'manifest.json'), { ...this.status(r), artifacts: this.store.list(r.id) })
     return {
       state: 'DONE',
+      deliverables: a.deliverables,
+      scope: 'Accepted snapshots at finish time only. Later edits require fresh verification.',
       verifiedSource,
       exported,
       archive: r.dir,
@@ -1368,6 +1393,8 @@ export class Engine extends Events {
   }
   async collectResult(name: string, a: Obj, signal?: AbortSignal, identity?: string) {
     const out = await this.call(name, a, signal, identity)
+    const ignored = a.reviews?.flatMap((g: Obj) => g.ignored || [])
+    if (ignored?.length) out.ignoredEvidence = ignored
     const r = this.runs.get(a.runId || out.runId)
     if (
       !r ||
@@ -1386,6 +1413,7 @@ export class Engine extends Events {
     const errors = out.dispatched?.filter((x: Obj) => x.error)
     return {
       ...batch,
+      ...(ignored?.length ? { ignoredEvidence: ignored } : {}),
       ...(name === 'begin'
         ? {
             version: out.version,
@@ -1432,6 +1460,7 @@ export class Engine extends Events {
       if (name === 'read')
         a = {
           ...a.query,
+          view: a.view || a.query?.view,
           runId: a.runId,
           phaseId: a.phaseId,
           evidenceId: a.evidenceId ?? a.query?.evidenceId,
@@ -1690,6 +1719,10 @@ export class Engine extends Events {
         const sharedFacts = confirmedFacts(review, a.discoveryReview)
         const plan = planFor({ ...r, sharedFacts }, a.plan)
         preflight(plan)
+        if (review.snapshotId)
+          for (const spec of plan.phases)
+            if (spec.cwd === r.workspace && spec.contracts?.length)
+              validateTargets(spec, this.store.load(r.id, review.snapshotId))
         await this.decide(r, d, {
           decision: 'accept',
           delivery: a.delivery,

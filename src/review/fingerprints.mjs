@@ -84,6 +84,23 @@ export function dependencyIndex(g, index, after) {
     const knownDynamic =
       prior?.dynamicVerified && prior?.parts?.uncertainty === fingerprint(dynamicSites)
     const reasons = []
+    const testInputs = [
+      canonical(commands),
+      [
+        process.platform,
+        process.version,
+        process.arch,
+        process.env.VIRTUAL_ENV || null,
+        process.env.PYTEST_ADDOPTS || null,
+      ],
+      helpers.map(mark),
+      deps.filter((k) => isTest(fileOf(k))).map(mark),
+      config.filter(isTest).map((f) => [f, after[f]]),
+    ]
+    const testSources = [
+      ['runner', fingerprint(testInputs.slice(0, 2))],
+      ...testInputs.slice(2).flatMap((rows) => rows.map((row) => [row[0], fingerprint(row)])),
+    ]
     const parts = {
       uncertainty: fingerprint(dynamicSites),
       contract: fingerprint([
@@ -99,20 +116,7 @@ export function dependencyIndex(g, index, after) {
         ordered(uncertain.map((x) => [x.from, x.call, x.kind, uniq(x.candidates)])),
         config.filter((f) => !isTest(f)).map((f) => [f, after[f]]),
       ]),
-      tests: fingerprint([
-        ordered(cases),
-        canonical(commands),
-        [
-          process.platform,
-          process.version,
-          process.arch,
-          process.env.VIRTUAL_ENV || null,
-          process.env.PYTEST_ADDOPTS || null,
-        ],
-        helpers.map(mark),
-        deps.filter((k) => isTest(fileOf(k))).map(mark),
-        config.filter(isTest).map((f) => [f, after[f]]),
-      ]),
+      tests: fingerprint([ordered(cases), ...testInputs]),
       evidence: fingerprint([
         uniq(unavailable),
         uniq(warnings.map((x) => x.replace(/ \d+ /g, ' '))),
@@ -161,6 +165,7 @@ export function dependencyIndex(g, index, after) {
       disposition: inherited ? 'INHERITED' : disposition(reasons, prior, hash, parts),
       retained: prior ? Object.keys(parts).filter((k) => prior.parts?.[k] === parts[k]) : [],
       probeOnly,
+      testSources,
       parts,
       hash,
       reasons,

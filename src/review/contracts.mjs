@@ -1,3 +1,4 @@
+import { posix } from 'node:path'
 import { need } from '../dsh/util.mjs'
 const checkId = (s) =>
   typeof s === 'string' && /^[a-zA-Z][\w-]*$/.test(s) && !['constructor', 'prototype'].includes(s)
@@ -100,6 +101,7 @@ export function contracts(plan, p) {
         x.targets.every((t) => typeof t === 'string' && t.trim()),
       'Declare priority and existing target paths or symbols',
     )
+    expandTargets(x.targets, [])
     need(
       Array.isArray(x.invariants) &&
         x.invariants.length &&
@@ -141,4 +143,41 @@ export function contractPrompt(spec, body) {
           )
           .join('\n\n')
     : ''
+}
+
+// Only match the existing workspace manifest. No filesystem traversal or write grant.
+export function expandTargets(targets, files, writes = null) {
+  const expanded = new Set()
+  for (const t of targets) {
+    if (!/[*?]|\/$/.test(t)) {
+      expanded.add(t)
+      continue
+    }
+    const pattern = t.endsWith('/') ? t + '**' : t
+    need(
+      !/[\\:\[\]{}()!]|(^|\/)\.\.?($|\/)|^\/|\/\//.test(pattern),
+      'Use a relative contract glob with *, ? or **: ' + t,
+    )
+    const matches = files.filter((f) => posix.matchesGlob(f, pattern))
+    if (!matches.length) {
+      if (writes)
+        need(
+          writes.some((w) =>
+            w.endsWith('/**')
+              ? pattern.startsWith(w.slice(0, -2)) || posix.matchesGlob(w, pattern)
+              : posix.matchesGlob(w, pattern),
+          ),
+          'Contract target matches no files: ' +
+            t +
+            '. Check the directory or declare the new path in writes.',
+        )
+      expanded.add(t)
+    }
+    for (const file of matches) expanded.add(file)
+  }
+  return [...expanded].sort()
+}
+export function validateTargets(spec, manifest) {
+  const files = Object.keys(manifest)
+  for (const c of spec.contracts || []) expandTargets(c.targets, files, spec.writes || [])
 }

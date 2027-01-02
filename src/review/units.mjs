@@ -1,3 +1,4 @@
+import { expandTargets } from './contracts.mjs'
 import { behaviorIndex } from '../analysis/behavior.mjs'
 import { sourceId, sourceAnchors } from './canonical.mjs'
 import { ordered } from './canonical.mjs'
@@ -237,7 +238,10 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
   const g = graph(index.entries, r.analysis)
   const groups = new Map(),
     sources = new Map(),
-    contracts = spec.contracts || []
+    contracts = (spec.contracts || []).map((c) => ({
+      ...c,
+      targets: expandTargets(c.targets, Object.keys(after)),
+    }))
   const tests = e.results.flatMap((t) =>
     (t.tests?.cases || []).map((c) => ({
       key: t.key,
@@ -430,7 +434,15 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
       }
       if (coverage.gaps.length) item.level = Math.max(item.level, 2)
     }
-    const verdict = evaluate(roots, item, commands, cases, warnings, previous[item.id], e, r.review)
+    const prior = previous[item.id] || p.findingHistory?.[item.id]
+    const verdict = evaluate(roots, item, commands, cases, warnings, prior, e, r.review)
+    if (prior && !previous[item.id]) {
+      verdict.inherited = false
+      verdict.probeOnly = false
+      if (verdict.disposition !== 'BLOCKED') verdict.disposition = 'REVERIFY'
+      verdict.reasons = verdict.reasons.filter((k) => k !== 'INHERITED')
+      verdict.reasons.push('HISTORY_ONLY')
+    }
     const { hash, inherited } = verdict
     if (verdict.reasons.includes('ANALYSIS_GAP')) e.manual = true
     const status = item.gaps.length

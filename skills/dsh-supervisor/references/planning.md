@@ -1,3 +1,9 @@
+## Review boundaries
+
+Keep tightly coupled edits in ordered steps under one integrated acceptance gate. Give each step concrete instructions, dependencies and observable outcomes. A step object may supply checks (named independent commands run at handoff) and selfChecks (named worker commands to run before continuing). Register commands in the corresponding plan tables. Reserve separate phases for independent changes or decisions needed before the next step.
+
+Contract targets support relative file patterns using *, ? and ** or a directory ending in /. Match against the workspace snapshot. Declare intended new paths in writes. Patterns grant no write permission. Prefer exact path::symbol for sensitive paths. Name forbiddenEffects by endpoint, with independent negative tests for each effect. Include configuration, docs and other required deliverables in the plan and complete them before acceptance.
+
 # Structured planning
 
 For an unfamiliar project set startDiscovery true on dsh_begin. Check important claims with dsh_inspect. Use dsh_read with {"kind":"facts","delivery":"D4","ids":["F2"],"include":["sources","relations"]} when needed. Check unresolved references. Never confirm superseded, stale or conflicting facts. In dsh_plan submit add {"discoveryReview":{"delivery":"D4","confirmed":["F2"],"finding":"The observed loader and actual exported signature agree.","resolution":"Explain any unknowns or conflicts and how they were resolved."}}. Include only independently verified IDs. Reference them in phase.facts. The resolution field is optional for clean discovery. Omit discoveryReview if already accepted separately.

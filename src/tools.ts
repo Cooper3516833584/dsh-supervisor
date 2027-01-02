@@ -14,7 +14,7 @@ const concise = {
     .array(
       z.strictObject({
         units: arr.min(1),
-        evidence: arr.min(1),
+        evidence: arr.min(1).optional(),
         source: s.trim().min(1).optional(),
         finding: s.trim().min(12),
       }),
@@ -48,6 +48,7 @@ const query = {
   mode: z
     .enum([
       'review',
+      'proof_index',
       'proof',
       'behavior',
       'entrypoints',
@@ -189,7 +190,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   inspect: [
-    'Batch snapshot queries. Use behavior for gaps and proof with ids for complete evidence. Use full for repeat source.',
+    'Use proof_index with units or contract for evidence by file. Include sites or cases for IDs. Use proof with selected IDs, full true to expand whole bundles. Batch related queries.',
     {
       ...run,
       ...query,
@@ -283,7 +284,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   decide: [
-    'Include verified groups even on reject. Add source to verified findings for manual gaps. Reject with defects citing current proof, probe or failure IDs.',
+    'Submit verified groups with units and a concrete finding. Supply source for manual review or let the supervisor link inspected evidence. Include verified groups on reject.',
     {
       ...phase,
       dispatch: arr.min(1).max(4).optional().describe('On acceptance dispatch the next ready phases.'),
@@ -361,6 +362,11 @@ const types: Record<string, [string, any]> = {
       ...op,
       note: s.optional(),
       summary: s.optional(),
+      deliverables: arr
+        .optional()
+        .describe(
+          'Required files relative to the main workspace, including final configuration and docs.',
+        ),
       language: z.enum(['zh', 'en']).optional(),
       report: z
         .strictObject({

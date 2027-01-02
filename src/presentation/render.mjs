@@ -1,5 +1,66 @@
+import { createHash } from 'node:crypto'
 import { need } from '../dsh/util.mjs'
 const json = (x) => JSON.stringify(x)
+
+// UTF-16 lengths let Code Mode check sections and individual units independently.
+export function receipt(text) {
+  return text.length + '@' + createHash('sha256').update(text).digest('hex').slice(0, 12)
+}
+function concise(u, shown) {
+  const groups = new Map()
+  for (const g of u.gaps || []) {
+    if (shown.has(g.id)) {
+      groups.set(g.id, [])
+      continue
+    }
+    shown.add(g.id)
+    const key = [g.kind, g.site, g.detail, ...(g.linked || [])].filter(Boolean).join(' ')
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(g.line + '=' + g.id)
+  }
+  const warnings = (u.warnings || []).filter((w) => !u.gaps?.some((g) => g.kind === w))
+  return [
+    [
+      u.id,
+      'L' + u.level,
+      u.title,
+      u.status,
+      u.disposition,
+      ...(u.delta || []).filter((x) => x !== u.disposition),
+      u.prior && 'pending ' + u.prior,
+    ]
+      .filter(Boolean)
+      .join(' '),
+    u.invariant?.join('\n'),
+    [
+      u.coverage?.testResult,
+      u.coverage?.behaviorCoverage,
+      u.tests != null && u.tests + ' cases',
+      u.uncertain && u.uncertain + ' unresolved',
+    ]
+      .filter(Boolean)
+      .join(' '),
+    u.effects?.length && 'Effects ' + u.effects.join(', '),
+    u.signals?.join(', '),
+    warnings.join('\n'),
+    u.hints && json(u.hints),
+    u.gapIds?.length && 'Open ' + u.gapIds.join(' '),
+    ...[...groups].map(([key, ids]) => [...ids, key].join(' ')),
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+function diagnostics(d) {
+  if (!d.cases?.length) return json(d)
+  const { cases, ...summary } = d
+  const groups = new Map()
+  for (const { id, failureId, fingerprint, ...details } of cases) {
+    const key = json(details)
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push([failureId, id].filter(Boolean).join(' '))
+  }
+  return [json(summary), ...[...groups].map(([details, ids]) => [details, ...ids].join('\n'))].join('\n')
+}
 function renderEvent(e, opts) {
   const sections = {}
   const lines = (name, ...parts) => {
@@ -12,6 +73,13 @@ function renderEvent(e, opts) {
     )
   const units = (e.units || []).filter((u) => !opts.units || opts.units.includes(u.id))
   const shown = new Set()
+  const compact =
+    opts.name !== 'read' &&
+    !opts.section &&
+    !opts.units &&
+    !opts.full &&
+    !e.units?.some((u) => u.details)
+  const unitReceipts = []
   const used = new Set(units.flatMap((u) => u.focus || []))
   lines(
     'execution',
@@ -34,7 +102,7 @@ function renderEvent(e, opts) {
   lines(
     'verification',
     ...(e.checks || []).map((c) => json(c)),
-    ...(e.diagnostics || []).map((d) => json(d)),
+    ...(e.diagnostics || []).map((d) => (compact ? diagnostics(d) : json(d))),
     e.replayedProbes && 'Fresh probes ' + json(e.replayedProbes),
     e.baselineFailures?.length ? 'Baseline acknowledgement ' + e.baselineFailures.join(' ') : null,
     e.outsidePaths?.length ? 'Outside scope ' + json(e.outsidePaths) : null,
@@ -53,64 +121,68 @@ function renderEvent(e, opts) {
     e.relocated && 'Current locations ' + json(e.relocated),
     e.reuse && 'Evidence available via dsh_read delivery or dsh_inspect proof. ' + json(e.reuse),
     e.inheritedUnits?.length ? 'Retained ' + e.inheritedUnits.join(' ') : null,
-    ...units.map((u) =>
-      u.prior
-        ? [
-            u.id +
-              ' L' +
-              u.level +
-              ' pending ' +
-              u.basis.join(' ') +
-              ' ' +
-              u.title +
-              (u.testEvidence ? ' Tests ' + u.testEvidence : '') +
-              (u.gapIds?.length ? ' · unresolved ' + u.gapIds.join(' ') : ''),
-          ].join('')
-        : [
-            '### ' +
+    ...units.map((u) => {
+      const body = compact
+        ? concise(u, shown)
+        : u.prior
+          ? [
               u.id +
-              ' · L' +
-              u.level +
-              ' · ' +
-              u.title +
-              ' · ' +
-              u.status +
-              ' · ' +
-              u.disposition,
-            u.coverage &&
-              [u.coverage.testResult, u.coverage.behaviorCoverage, 'decision pending'].join(' · '),
-            ...(u.gaps || []).map((g) =>
-              shown.has(g.id)
-                ? g.id
-                : (shown.add(g.id),
-                  g.id +
-                    ' ' +
-                    g.kind +
-                    ' ' +
-                    g.site +
-                    ':' +
-                    g.line +
-                    ' ' +
-                    g.detail +
-                    ' ' +
-                    g.linked.join(' ') +
-                    (g.source ? ' ' + g.source : '')),
-            ),
-            u.invariant?.join('\n'),
-            u.delta?.length ? 'Delta ' + u.delta.join(', ') : null,
-            u.retained?.length ? 'Unchanged ' + u.retained.join(', ') : null,
-            'Bundle ' + u.basis.join(' ') + (u.focus?.length ? ' · Source ' + u.focus.join(' ') : ''),
-            u.testEvidence ? 'Tests ' + u.testEvidence + ' (' + u.tests + ')' : null,
-            u.effects?.length ? 'Effects ' + u.effects.join(', ') : null,
-            u.signals?.join(', '),
-            u.warnings?.join('\n'),
-            u.hints && json(u.hints),
-            u.uncertain ? 'Unresolved calls ' + u.uncertain : null,
-            u.suggestion,
-          ]
-            .filter(Boolean)
-            .join('\n'),
-    ),
+                ' L' +
+                u.level +
+                ' pending ' +
+                u.basis.join(' ') +
+                ' ' +
+                u.title +
+                (u.testEvidence ? ' Tests ' + u.testEvidence : '') +
+                (u.gapIds?.length ? ' · unresolved ' + u.gapIds.join(' ') : ''),
+            ].join('')
+          : [
+              '### ' +
+                u.id +
+                ' · L' +
+                u.level +
+                ' · ' +
+                u.title +
+                ' · ' +
+                u.status +
+                ' · ' +
+                u.disposition,
+              u.coverage &&
+                [u.coverage.testResult, u.coverage.behaviorCoverage, 'decision pending'].join(' · '),
+              ...(u.gaps || []).map((g) =>
+                shown.has(g.id)
+                  ? g.id
+                  : (shown.add(g.id),
+                    g.id +
+                      ' ' +
+                      g.kind +
+                      ' ' +
+                      g.site +
+                      ':' +
+                      g.line +
+                      ' ' +
+                      g.detail +
+                      ' ' +
+                      g.linked.join(' ') +
+                      (g.source ? ' ' + g.source : '')),
+              ),
+              u.invariant?.join('\n'),
+              u.delta?.length ? 'Delta ' + u.delta.join(', ') : null,
+              u.retained?.length ? 'Unchanged ' + u.retained.join(', ') : null,
+              'Bundle ' + u.basis.join(' ') + (u.focus?.length ? ' · Source ' + u.focus.join(' ') : ''),
+              u.testEvidence ? 'Tests ' + u.testEvidence + ' (' + u.tests + ')' : null,
+              u.effects?.length ? 'Effects ' + u.effects.join(', ') : null,
+              u.signals?.join(', '),
+              u.warnings?.join('\n'),
+              u.hints && json(u.hints),
+              u.uncertain ? 'Unresolved calls ' + u.uncertain : null,
+              u.suggestion,
+            ]
+              .filter(Boolean)
+              .join('\n')
+      unitReceipts.push([u.id, receipt(body)])
+      return body
+    }),
   )
   lines(
     'proof',
@@ -158,10 +230,16 @@ function renderEvent(e, opts) {
       Object.hasOwn(sections, opts.section),
       'Unknown section. Use ' + Object.keys(sections).join(', '),
     )
+  const sent = names.filter(
+    (k) => (!opts.section || opts.section === k) && !opts.receivedSections?.includes(k),
+  )
   const ref = e.delivery || 'D' + e.seq
   return [
     '# ' + ref + ' · ' + e.phase + ' · ' + (e.state || e.kind),
-    'Sections ' + names.join(', '),
+    'Sections ' + sent.map((k) => k + ' ' + receipt(sections[k])).join(', '),
+    sent.includes('contracts') &&
+      unitReceipts.length > 0 &&
+      'Units ' + unitReceipts.map(([id, sum]) => id + ' ' + sum).join(', '),
     e.verification && [e.execution, e.verification, e.completeness, e.review].join(' · '),
     e.allowedActions && 'Actions ' + e.allowedActions.join(', '),
     e.next,

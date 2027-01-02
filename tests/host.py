@@ -3,7 +3,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re,json,os,shutil,subprocess,threading,uuid,sys,tempfile
 repo=Path(__file__).resolve().parent.parent
-temp=Path(tempfile.mkdtemp(prefix='host29-',dir=os.getenv('DSH_TEST_ROOT')))
+temp=Path(tempfile.mkdtemp(prefix='host210-',dir=os.getenv('DSH_TEST_ROOT')))
 home=temp/'codex'
 work=temp/'work'
 for d in [home,work,temp/'dsh',temp/'bench']:d.mkdir()
@@ -36,7 +36,7 @@ def fixture():
  yield from call('storage',action='stats')
  start=yield from call('begin',view='structured',workspace=str(work),goal='Exercise the local fixture in this directory only.',complexity='simple',discovery='required')
  run['runId']=start['runId']
- assert start['version']=='2.9.0'
+ assert start['version']=='2.10.0'
  inv=yield from call('discover')
  yield from call('decide',delivery=inv['events'][0]['delivery'],decision='accept',note='Read-only inventory verified.',manualEvidence='No changes in source.',)
  plan={'requirements':[{'id':'R','text':'Check greeting'}],'phases':[{'id':'A','title':'Check greeting','steps':['ASK_FIRST. Ask a question about the fixture and report. Do not edit files.'],'examples':['greeting() returns hello'],'targets':['hello.py'],'writes':[],'requirements':['R'],'acceptance':['Read-only verification'],'manual':'Inspect greeting and run a probe.', 'verification':{'contracts':[{'id':'C01','priority':'critical','title':'Greeting','targets':['hello.py::greeting'],'invariants':['Return hello.']}] }}]}
@@ -83,7 +83,13 @@ def fixture():
  result=yield from call('plan',action='submit',discoveryReview={'delivery':delivery,'confirmed':[facts[0]['id']],'finding':'Read-only inventory and copy verified.'},plan=plan,dispatch=['A'])
  assert isinstance(result,str) and 'End D' in result and '## contracts' in result
  ev=(yield from call('read',kind='delivery',view='structured',delivery=re.search(r'End (D\d+)',result)[1]))['events'][0]
- assert ev['phase']=='A'
+ assert ev['phase']=='A' and 'Units ' in result
+ unit=ev['units'][0]
+ lookup=yield from call('inspect',delivery=ev['delivery'],queries=[{'mode':'proof_index','units':[unit['id']],'include':['sites','cases']},{'mode':'proof','ids':unit['basis']}])
+ assert lookup['data']=={} and lookup['results'][0]['value'][0]['bundle']==unit['basis'][0]
+ assert lookup['results'][1]['value']['index'][0]['unit']==unit['id']
+ contents=yield from call('inspect',delivery=ev['delivery'],mode='proof',ids=unit['basis'],full=True)
+ assert unit['basis'][0] in contents['data']
  delivery=ev['delivery']
  resume=yield from call('read',delivery=delivery,kind='resume_delivery',receivedSections=['execution'])
  assert 'End '+delivery in resume and '## execution' not in resume
@@ -97,10 +103,10 @@ def fixture():
  assert not wrong['ok'] and wrong['signatureError']
  fixed=yield from call('review',delivery=delivery,action='probe',contract='C01',replacesProbe=wrong['id'],correction='Fixture greeting accepts no arguments.',verification={'kind':'python','source':'from hello import greeting\nassert greeting() == "hello"'})
  assert fixed['ok'] and fixed['replacesProbe']==wrong['id']
- saved=yield from call('review',delivery=delivery,action='checkpoint',verified=[dict(units=[ev['units'][0]['id']],evidence=[probe['id']],finding='Isolated greeting invocation returned hello.')])
+ saved=yield from call('review',delivery=delivery,action='checkpoint',verified=[dict(units=[ev['units'][0]['id']],finding='Isolated greeting invocation returned hello.')])
  assert saved['saved']==[ev['units'][0]['id']]
  yield from call('decide',delivery=delivery,decision='accept',manualEvidence='Read-only verification completed.')
- assert (yield from call('finish',summary='Completed the second run.'))['state']=='DONE'
+ assert (yield from call('finish',summary='Completed the second run.',deliverables=['hello.py']))['state']=='DONE'
  assert len((yield from call('usage',scope='task'))['attempts'])==1
  assert (yield from call('usage',scope='phase',phaseId='A'))['scope']=='phase'
 
@@ -127,6 +133,7 @@ class Handler(BaseHTTPRequestHandler):
      for f in x.get('tools',[x]):
       if 'dsh_' in f.get('name',''):tools['dsh_'+f['name'].split('dsh_')[-1]]=f
     if tools:print('names',list(tools),flush=True)
+    else:print('Router tools',[(x.get('type'),x.get('name'),[a.get('name') for a in x.get('tools',[])]) for x in available],flush=True)
    if last:
     out=next(x for x in reversed(body['input']) if x.get('call_id')==last and 'output' in x)['output']
     if code_mode:
@@ -175,6 +182,7 @@ wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
 [mcp_servers.dsh-supervisor]
+required = true
 command = {dumps(shutil.which("node"))}
 args = [{dumps(server)}]
 cwd = {dumps(str(Path(server).resolve().parent.parent))}

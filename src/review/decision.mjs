@@ -16,7 +16,10 @@ export function approve(store, r, p, a, v = store.load(r.id, p.reviewId)) {
       need(
         unit &&
           m.finding?.trim().length >= 12 &&
-          (unit.refs.includes(m.source) ||
+          ((unit.refs.includes(m.source) &&
+            /^E(?!V)/.test(m.source) &&
+            p.reviewId &&
+            p.ledger?.[m.source]?.version === p.reviewId) ||
             [
               ...unit.roots,
               ...(unit.behavior?.dependencies || []),
@@ -41,7 +44,7 @@ export function approve(store, r, p, a, v = store.load(r.id, p.reviewId)) {
       group.result === 'verified' &&
         group.finding.trim().length >= 12 &&
         group.units.length &&
-        group.basis.length,
+        (group.basis.length || group.autoLink),
       'Supply current units, independent evidence and a finding',
     )
     const ids = new Set(group.units)
@@ -58,30 +61,87 @@ export function approve(store, r, p, a, v = store.load(r.id, p.reviewId)) {
           ...u.relations.flatMap((x) => [x.from, x.to]),
         ].some((root) => root.split('::')[0] === p.ledger[id].file)) ||
       probes.some((x) => x.id === id && (!x.contract || x.contract === u.contract))
-    need(
-      group.basis.every((id) => related.some((x) => supports(x, id))),
-      'Unknown or stale evidence reference',
-    )
+    const invalid = []
+    const basis = group.basis.filter((id) => {
+      if (related.some((u) => supports(u, id))) return true
+      const owners = v.units.filter((u) => u.refs.includes(id)).map((u) => u.id)
+      invalid.push({ id, reason: owners.length ? 'other_unit' : 'unknown_or_stale', owners })
+      return false
+    })
+    if (invalid.length) {
+      // Only salvage redundant child IDs alongside independently adequate evidence and a scoped review.
+      if (
+        !invalid.every((x) => x.owners.length && /^(E(?!V)|T)/.test(x.id)) ||
+        !related.every(
+          (u) =>
+            (basis.includes(u.bundle) ||
+              basis.some(
+                (id) =>
+                  /^E(?!V)/.test(id) &&
+                  u.refs.includes(id) &&
+                  p.reviewId &&
+                  p.ledger?.[id]?.version === p.reviewId,
+              )) &&
+            a.manual?.some((m) => m.units.includes(u.id)),
+        )
+      )
+        throw Object.assign(Error('Unknown or stale evidence reference'), { invalid })
+      group.ignored = invalid
+    }
     for (const unit of related) {
       if (a.onlyUnit && unit.id !== a.onlyUnit) continue
-      need(
-        !selected[unit.id] && group.basis.some((id) => supports(unit, id)),
-        'Include evidence for each unit exactly once',
-      )
       const scoped = a.manual?.find((x) => x.units.includes(unit.id))
-      const targeted = group.basis.some((id) =>
+      const linked = basis.filter((id) => supports(unit, id))
+      if (group.autoLink && !group.basis.length) {
+        const source = Object.keys(p.ledger || {}).filter((id) => {
+          const row = p.ledger[id]
+          if (
+            !/^E(?!V)/.test(id) ||
+            !p.reviewId ||
+            row?.version !== p.reviewId ||
+            !row.file ||
+            v.evidence?.[id]?.side === 'before'
+          )
+            return false
+          if (!unit.roots.some((k) => k.split('::')[0] === row.file)) return false
+          if (unit.refs.includes(id)) return true
+          // A search hit elsewhere in the same file cannot prove this unit.
+          return (
+            row.start &&
+            unit.refs.some((ref) => {
+              const site = v.evidence?.[ref]
+              return (
+                site?.file === row.file &&
+                site.side !== 'before' &&
+                site.line >= row.start &&
+                site.line <= (row.end ?? row.start)
+              )
+            })
+          )
+        })
+        const targeted = probes
+          .filter((x) => x.contract && x.contract === unit.contract)
+          .map((x) => x.id)
+        need(
+          scoped || source.length || targeted.length,
+          'Inspect a related source, supply a scoped source finding or run a targeted probe for ' +
+            unit.id,
+        )
+        linked.push(...source, ...targeted)
+        if (unit.bundle && unit.refs.includes(unit.bundle)) linked.push(unit.bundle)
+        else linked.push(...unit.refs.filter((id) => id.startsWith('T')))
+      }
+      need(!selected[unit.id] && linked.length, 'Include evidence for each unit exactly once')
+      const targeted = linked.some((id) =>
         probes.some((x) => x.id === id && x.contract && x.contract === unit.contract),
       )
       if (unit.behavior?.gaps?.length)
         need(
           scoped ||
-            unit.behavior.gaps.every((g) =>
-              probes.some((x) => x.gap === g.id && group.basis.includes(x.id)),
-            ),
+            unit.behavior.gaps.every((g) => probes.some((x) => x.gap === g.id && linked.includes(x.id))),
           'Resolve behavior gaps with scoped manual evidence or targeted gap probes',
         )
       if (unit.level >= 3) {
-        const linked = group.basis.filter((id) => supports(unit, id))
         const hasProbe =
           targeted ||
           (!unit.contract &&
@@ -115,14 +175,17 @@ export function approve(store, r, p, a, v = store.load(r.id, p.reviewId)) {
         dynamicVerified: !!(unit.dynamic && (targeted || scoped)),
         manual: scoped,
         parts: unit.parts,
+        tests: unit.cases?.map((x) => [x.key, x.id, x.status, x.fingerprint ?? null]),
+        testSources: unit.testSources,
         probeArtifacts: probes
-          .filter((x) => x.reusable && group.basis.includes(x.id) && supports(unit, x.id))
+          .filter((x) => x.reusable && linked.includes(x.id) && supports(unit, x.id))
           .map((x) => x.artifact),
-        basis: group.basis.filter((id) => supports(unit, id)),
+        basis: linked,
         finding: group.finding,
         reviewId: p.reviewId,
       }
     }
+    if (!a.onlyUnit) group.basis = [...new Set(related.flatMap((u) => selected[u.id].basis))]
   }
   for (const u of v.units) {
     if ((u.inherited || (p.evidence && p.revalidated?.[u.id] === p.evidence)) && !selected[u.id])

@@ -93,18 +93,15 @@ export function behaviorIndex(g) {
       const linked = assertions.filter(
         ([id]) => tests.has(id) && executed.has(id.split('::')[1].split('.').at(-1)),
       )
-      const text = linked
-        .map(([id, l, , end]) =>
-          lines(file(id))
-            .slice(l - 1, end)
-            .join(' '),
-        )
-        .join('\n')
-      const negative =
-        /\b(?:not|false|none|null|never|empty|zero)\b|not_called|[=!]==?\s*(?:0|\[\])|toHaveLength\(0\)/i.test(
-          text,
-        )
-      const direct = linked.length > 0 && text.includes(source.key.split(/::|\./).at(-1))
+      const statements = linked.map(([id, l, , end]) =>
+        lines(file(id))
+          .slice(l - 1, end)
+          .join(' '),
+      )
+      const sink = source.key.split(/::|\./).at(-1)
+      const matches = statements.filter((text) => text.includes(sink))
+      const direct = matches.length > 0
+      const negative = matches.some((text) => negativeAssertion(text, sink))
       const row = {
         entry: other.id,
         line: other.line,
@@ -271,11 +268,14 @@ export function behaviorIndex(g) {
           .join(' '),
       )
       .join('\n')
-    if (
-      contract?.forbiddenEffects?.length &&
-      !paths.some((x) => x.negative && x.assertion === 'candidate')
-    )
-      gap('NEGATIVE_ASSERTION_UNRESOLVED', contract.id, 0, contract.forbiddenEffects.join(', '))
+    for (const effect of contract?.forbiddenEffects || []) {
+      const key = effect.trim().toLowerCase()
+      const candidates = paths.filter((x) =>
+        [x.effect, x.effect.split(/::|\./).at(-1)].some((s) => s.toLowerCase() === key),
+      )
+      if (!candidates.length || !candidates.every((x) => x.negative && x.assertion === 'candidate'))
+        gap('NEGATIVE_ASSERTION_UNRESOLVED', contract.id, 0, effect)
+    }
     if (contract?.expectedEffects?.length && !paths.some((x) => x.assertion === 'candidate'))
       gap('EFFECT_ASSERTION_UNRESOLVED', contract.id, 0, contract.expectedEffects.join(', '))
     if (
@@ -323,4 +323,12 @@ export function testIntegrity(file, before, after) {
   ])
     if ([...after.matchAll(pattern)].length > [...before.matchAll(pattern)].length) risks.push(warning)
   return risks
+}
+
+// An unrelated negative assertion in the same test cannot cover a sink.
+export function negativeAssertion(text, sink) {
+  if (!sink || !text.split(/[^\w$]+/).includes(sink)) return false
+  return /\b(?:not|never)\b|(?:assert_)?not_called\b|===?\s*(?:false\b|none\b|null\b|0\b(?!\.\d)|\[\])|\bis\s+(?:false|none)\b|toHaveLength\(0\)/i.test(
+    text.replace(/(?:!=+|!==?)\s*/g, ' '),
+  )
 }

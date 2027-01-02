@@ -60,7 +60,8 @@ export function partialReview(store, r, p, a, error) {
         missing.push({
           units: [id],
           reason: err.message,
-          references: v.units.find((u) => u.id === id)?.bundle,
+          invalid: err.invalid,
+          bundle: v.units.find((u) => u.id === id)?.bundle,
         })
       }
     }
@@ -74,6 +75,7 @@ export function partialReview(store, r, p, a, error) {
       if (
         u.level >= 2 &&
         !u.inherited &&
+        !(p.reviewId && p.checkpoints?.[u.id]?.reviewId === p.reviewId) &&
         p.revalidated?.[u.id] !== p.evidence &&
         !seen.has(u.id) &&
         !missing.some((x) => x.units.includes(u.id))
