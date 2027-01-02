@@ -1,3 +1,11 @@
+# 2.11.0
+
+- Build repair briefs from structured defects and selected evidence. Deduplicate diagnostics and keep placeholder checks separate from source data.
+- Separate rejected requests from dispatched retries and explain conflicting scope transfer arguments.
+- Group behavior obligations by site and effect. Track alternate awaited endpoints, optional effect bindings and scoped evidence through drafts.
+- Add review_paths and isolated focused_tests. Defer supporting inventory and blocked scope details with full records retained.
+- Track failed requests and refresh provisional usage on completion when the bound host log is available.
+
 # 2.10.0
 
 - Index proof bundles in agent view, preserve explicit expansion and structured clients, and resolve file-qualified symbol queries.

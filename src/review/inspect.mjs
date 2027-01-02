@@ -1,3 +1,4 @@
+import { reviewPaths } from './paths.mjs'
 import { proofIndex } from './index.mjs'
 import { sourceId } from './canonical.mjs'
 import { buildIndex, verified } from '../analysis/index.mjs'
@@ -81,7 +82,8 @@ export async function inspect(engine, r, p, a) {
         )
       if (q.contract) need(units.length, 'Unknown contract')
       let value
-      if (mode === 'proof_index') {
+      if (mode === 'review_paths') value = reviewPaths(units, q, put, source, scrub)
+      else if (mode === 'proof_index') {
         value = proofIndex(review, units, q, p)
       } else if (mode === 'failure_identity')
         value = review.diagnostics

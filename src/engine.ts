@@ -1,3 +1,4 @@
+import { scopeBlock } from './review/receipts.mjs'
 import { validateTargets } from './review/contracts.mjs'
 import { preflight } from './verification/command.mjs'
 import { actions, outcome, removable } from './lifecycle/states.mjs'
@@ -243,7 +244,7 @@ export class Engine extends Events {
     this.emit(r, undefined, 'created', {}, false)
     return {
       ...this.status(r),
-      version: '2.10.0',
+      version: '2.11.0',
       fresh: true,
       taskId: r.taskId,
       prepared: copy
@@ -871,7 +872,10 @@ export class Engine extends Events {
   }
   async decide(r: Obj, p: Obj, a: Obj) {
     a = mergeDraft(p, a)
-    if (a.defects?.length) a = { ...a, markdown: correction(this.store, r, p, a) }
+    if (a.defects?.length) {
+      if (a.markdown?.trim()) brief(a.markdown, false)
+      a = { ...a, markdown: correction(this.store, r, p, a) }
+    }
     if (a.decision === 'repair') {
       need(p.id !== 'DISCOVERY', 'Use supplemental discovery')
       brief(a.markdown, false)
@@ -887,7 +891,7 @@ export class Engine extends Events {
     )
     if (a.decision === 'reject' && a.markdown) {
       need(p.id !== 'DISCOVERY', 'Use supplemental discovery')
-      brief(a.markdown, false)
+      if (!a.defects?.length) brief(a.markdown, false)
       need(a.markdown.length >= 90, 'Specify a detailed correction')
     }
     const spec = this.spec(r, p),
@@ -980,7 +984,7 @@ export class Engine extends Events {
       false,
     )
     if (a.decision === 'reject' && a.markdown && p.state === 'NEEDS_FIX')
-      return this.decide(r, p, { decision: 'repair', markdown: a.markdown })
+      return this.start(r, p, 'repair', '## Repair ' + (p.repairs + 1) + '\n' + a.markdown)
     if (a.decision === 'accept' && a.dispatch) return this.chain(r, a.dispatch)
     return this.status(r)
   }
@@ -1289,17 +1293,26 @@ export class Engine extends Events {
         'auto-' + identity)
     const replay = key && this.store.receipt(key, identity)
     if (replay) return present(replay, { ...a, name, view: a.view || this.runs.get(replay.runId)?.view })
-    const resolved = resolveRequest(this, name, a)
-    if (resolved.selection) return resolved.selection
-    a = resolved.args!
-    if (name === 'begin' && !original.view && this.ctx.config.delivery?.view)
-      a.view = this.ctx.config.delivery.view
-    if (key) a.requestId = key
     try {
+      const resolved = resolveRequest(this, name, a)
+      if (resolved.selection) return resolved.selection
+      a = resolved.args!
+      if (name === 'begin' && !original.view && this.ctx.config.delivery?.view)
+        a.view = this.ctx.config.delivery.view
+      if (key) a.requestId = key
       out = await this.collectResult(name, a, signal, identity)
     } catch (err: any) {
       const r = this.runs.get(a.runId)
       if (r && !r.closed && !signal?.aborted && name !== 'usage') {
+        const calls = (r.toolMetrics ??= {})
+        const record = (calls[name] ??= { count: 0, chars: 0, inputChars: 0 })
+        record.failed = (record.failed || 0) + 1
+        record.failedInputChars = (record.failedInputChars || 0) + JSON.stringify(original).length
+        const metrics = (r.reviewMetrics ??= {})
+        if (name === 'decide' && ['reject', 'repair'].includes(a.decision))
+          metrics.failedRepairRequests = (metrics.failedRepairRequests || 0) + 1
+        if (name === 'plan' && a.action === 'supersede')
+          metrics.failedTransfers = (metrics.failedTransfers || 0) + 1
         recordIssues(r, [{ type: 'TOOL_ERROR', tool: name, detail: String(err.message || err) }])
         this.store.save(r)
       }
@@ -1315,6 +1328,7 @@ export class Engine extends Events {
       const agentView = (a.view || run.view) === 'agent' && run.delivery?.mode !== 'full'
       for (const event of out.events || []) {
         const phase = this.phases(run).find((x: Obj) => x.id === event.phase)
+        if (agentView && name !== 'read' && scopeBlock(event)) continue
         if (
           agentView &&
           (name !== 'read' ||
@@ -1378,6 +1392,11 @@ export class Engine extends Events {
         partialDecisionRetries: a.draft,
         deliveryRecoveryCalls: a.kind === 'resume_delivery',
         probeReuses: out?.reused,
+        pathQueries:
+          name === 'inspect' && (a.queries || [a]).some((q: Obj) => q.mode === 'review_paths'),
+        focusedChecks: name === 'review' && a.verification?.kind === 'focused_tests',
+        manualTakeovers:
+          name === 'review' && a.issues?.some((x: Obj) => /TAKEOVER|MANUAL_REPAIR/.test(x.type)),
       }))
         if (add) rm[k] = (rm[k] || 0) + 1
       const calls = (run.toolMetrics ??= {})
@@ -1591,10 +1610,9 @@ export class Engine extends Events {
       'Resolve original scope violations and drift before transfer',
     )
     if (a.inherit) {
-      need(
-        a.remainingWork?.length && a.additionalTargets?.length && !a.phase,
-        'Specify additionalTargets and remainingWork',
-      )
+      need(!a.phase, 'Conflicting supersede fields: inherit and phase')
+      need(a.additionalTargets?.length, 'Supply additionalTargets with new exact paths')
+      need(a.remainingWork?.length, 'Supply remainingWork with concrete steps')
       const review = this.store.load(r.id, old.reviewId)
       const keep = (a.preserve || []).map((id: string) => {
         const u = review.units.find((x: Obj) => x.id === id)
@@ -1626,7 +1644,7 @@ export class Engine extends Events {
     )
     need(
       next.writes.some((x: string) => !prior.writes.includes(x)),
-      'Require additional scope',
+      'Require additional scope. Use reject with defects for in-scope repairs',
     )
     need(
       next.writes.every((x: string) => next.markdown?.includes(x)),

@@ -180,6 +180,9 @@ export function prompt(r: Obj, spec: Obj, body: string, extra: string, handoffs:
     !spec.selfChecks?.length
       ? 'The supervisor runs pytest after handoff. Inspect changes and assertions yourself. Do not run pytest in the sandbox. Mark the suite as pending independent verification.'
       : '',
+    spec.id !== 'DISCOVERY' && !spec.selfChecks?.length
+      ? 'No sandbox test commands are assigned. Review code and assertions statically. Leave checks, temp-directory probes and filesystem smoke scripts to the host.'
+      : '',
     'If a sandbox check hits a pytest temporary-directory permission error, stop the check and report the blocker immediately. Never change ACLs, request elevation, disable fixtures or probe alternate runners. Avoid repeated environment diagnosis. Report unresolved issues honestly.',
   ]
     .filter(Boolean)

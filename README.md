@@ -1,6 +1,12 @@
-# DSH Supervisor 2.10
+# DSH Supervisor 2.11
 
 A local stdio MCP server and English agent skill. Delegate discovery and implementation to DeepSeek Harness (DSH), supervise public milestones, then independently review each completed phase. The default route is official deepseek-flash. Use a current Node 24 installation (minimum 22.13) and an installed DSH with its SDK profile.
+
+## Targeted repair and acceptance
+
+Reject in-scope defects in one decision. The supervisor attaches selected locations, explicit evidence and diagnostics once. Correct invalid requests on the same delivery. Additional scope uses supersede with either inherit or a complete phase. Three unsuccessful dispatched repairs trigger phase-level takeover.
+
+Use dsh_inspect review_paths for unresolved behaviors. Review each distinct effect and entry point with current source or isolated probes. Run focused_tests with registered pytest settings in a disposable copy. Full deliveries and artifacts remain available on demand. The connected worker can refresh usage on host completion without a scheduled task.
 
 ## Focused acceptance
 

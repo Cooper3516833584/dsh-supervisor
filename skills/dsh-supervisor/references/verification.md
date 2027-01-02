@@ -73,3 +73,7 @@ Use dsh_review action probe with the current evidenceId and verification {"kind"
 Inspect failure for assertion, operator, actual, expected, location and raw diagnostics. A value inferred from operands can be ambiguous. Verify orientation and error identity before classifying a regression. Unknown, changed, missing or newly failing tests require investigation.
 
 A Python probe with signatureError true failed at the probe call site. Correct the invocation using another probe with the same delivery, contract and gap, setting replacesProbe to the failed probe ID and correction to the specific reason. Preserve the target, assertions and surrounding program. Only a successful, independently checked correction can retire that failure. Failed assertions and application exceptions remain blocking. Use a fresh review for other changes.
+
+## Isolated focused checks
+
+Use dsh_review with {"delivery":"D8","action":"focused_tests","verification":{"paths":["tests/test_state.py::test_reload"],"check":"unit"}}. Use current workspace-relative Python test files or node IDs. Omit check when there is only one registered pytest runner. The controller reuses the runner in a disposable workspace. Inspect exceptions and use dsh_read kind artifact with artifactId for raw output. A focused pass supplements the required checks. It cannot by itself resolve unrelated gaps.

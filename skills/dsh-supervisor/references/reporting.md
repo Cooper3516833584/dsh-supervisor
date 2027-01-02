@@ -2,7 +2,7 @@
 
 Use scope task with taskId to aggregate retries, including cancelled attempts. Supply the same taskId explicitly when recreating a run for that task. Keep unrelated tasks separate. Scope phase takes phaseId. Scope run uses its time window and scope turn includes complete containing host turns. Inspect stageEstimates, publicTools and diagnostics. Attribution from public timestamps is approximate and mixed calls may be unattributed. Characters are independent of token counters.
 
-A later usage request or next opening of this thread can finalize a completed turn. Check measurementStatus and task-usage.json. Incomplete logs remain provisional or incomplete. No service needs to stay open after the task.
+The connected worker can finalize counters on a host completion event. A later usage request or next opening of this thread can also finalize a completed turn. Public tool references are estimates. Use server metrics for failed requests and dispatched repairs. Check measurementStatus and task-usage.json. Incomplete logs remain provisional or incomplete. No service needs to stay open after the task.
 
 Set reporting.exportDirectory at begin for a requested external Markdown file. The directory must already exist outside source, workspace and history. Confirm exported.file or report the export error. Inspect issue-history.json for grouped events, occurrence counts and observed resolution evidence. A recovered check does not imply task acceptance.
 

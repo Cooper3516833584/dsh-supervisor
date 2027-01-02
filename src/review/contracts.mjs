@@ -89,6 +89,22 @@ export function contracts(plan, p) {
           x.requirements.every((id) => plan.requirements.some((q) => q.id === id)),
         'Unrelated requirements',
       )
+    if (x.effectBindings != null) {
+      const seen = new Set()
+      need(Array.isArray(x.effectBindings), 'Use effectBindings as an array')
+      for (const b of x.effectBindings) {
+        need(
+          b &&
+            [...(x.expectedEffects || []), ...(x.forbiddenEffects || [])].includes(b.requirement) &&
+            !seen.has(b.requirement) &&
+            Array.isArray(b.endpoints) &&
+            b.endpoints.length &&
+            b.endpoints.every((k) => typeof k === 'string' && k.trim()),
+          'Map each effectBindings requirement once to concrete endpoints',
+        )
+        seen.add(b.requirement)
+      }
+    }
     if (x.examples) need(Array.isArray(x.examples), 'Use an examples array')
     need(
       !x.requirement || p.requirements.includes(x.requirement),
@@ -106,7 +122,7 @@ export function contracts(plan, p) {
       Array.isArray(x.invariants) &&
         x.invariants.length &&
         x.invariants.every((s) => typeof s === 'string' && s.trim()),
-      'Supply behavioral invariants',
+      'Supply behavioral invariants for contract ' + x.id + ' in verification.contracts[].invariants',
     )
     need(
       (x.scenarios || []).every((s) =>
@@ -130,6 +146,7 @@ export function contractPrompt(spec, body) {
                 'contexts',
                 'expectedEffects',
                 'forbiddenEffects',
+                'effectBindings',
                 'entryPoints',
                 'identityResolvers',
                 'examples',

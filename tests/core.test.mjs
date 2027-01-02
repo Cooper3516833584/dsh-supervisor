@@ -1152,3 +1152,79 @@ test('short acknowledgement does not consume an unrelated concurrent event', asy
     [q],
   )
 })
+
+test('failed repair validation preserves state and calls, structured reject starts exactly one real attempt', async (t) => {
+  const { submit, dispatch, complete, settle, e, r, store } = await setup(t)
+  await submit()
+  await dispatch()
+  await complete()
+  const p = r.phases.A
+  const a = {
+    runId: r.id,
+    phaseId: 'A',
+    decision: 'reject',
+    note: 'Read the recorded failure',
+    evidenceId: p.evidence,
+    requestId: uid(),
+    defects: [
+      {
+        actual: 'An existing fixture uses the identifier tbd.',
+        expected: 'Do not discard the input',
+        fix: 'TODO',
+        regression: 'Exercise an existing record.',
+      },
+    ],
+  }
+  await assert.rejects(e.handle('decide', a), /placeholder/)
+  assert.equal(p.repairs, 0)
+  assert.equal(p.state, 'REVIEW')
+  assert.equal(r.toolMetrics.decide.failed, 1)
+  a.defects[0].fix = 'Keep the valid names tbd and FIXME when reading records.'
+  a.markdown = 'Extend only the existing parser and check that the original records are preserved.'
+  a.requestId = uid()
+  await e.handle('decide', a)
+  await settle()
+  assert.equal(p.repairs, 1)
+  assert.match(store.load(r.id, p.briefId), /tbd and FIXME/)
+  await e.handle('decide', a)
+  assert.equal(p.repairs, 1)
+  await complete()
+})
+test('focused pytest uses the registered runner, avoids workspace debris, keeps full artifact', async (t) => {
+  const { call, dispatch, complete, r, store, e } = await setup(t, { view: 'agent' })
+  const q = structuredClone(plan)
+  q.checks = {
+    suite: {
+      argv: ['python', '-B', '-m', 'pytest', '-q', 'test_floor.py'],
+      format: 'pytest',
+      baselineMode: 'off',
+    },
+  }
+  q.phases[0].checks = ['suite']
+  const file = path.join(r.workspace, 'test_floor.py')
+  fs.writeFileSync(file, 'def test_value(tmp_path):\n assert tmp_path.is_dir()\n')
+  fs.writeFileSync(
+    path.join(r.workspace, 'pytest.ini'),
+    '[pytest]\naddopts = --basetemp=.project_test_tmp\n',
+  )
+  await call('plan', { action: 'submit', plan: q })
+  await dispatch()
+  await complete()
+  const p = r.phases.A
+  const probe = (paths) =>
+    e.handle('review', {
+      runId: r.id,
+      phaseId: 'A',
+      evidenceId: p.evidence,
+      action: 'focused_tests',
+      verification: { paths },
+      view: 'agent',
+    })
+  await assert.rejects(probe(['../test_floor.py']), /exact snapshot/)
+  const out = await probe(['test_floor.py::test_value'])
+  assert(out.ok)
+  assert.equal(out.passed, 1)
+  assert.equal(out.tests, undefined)
+  assert.equal(store.load(r.id, out.artifact).tests.length, 1)
+  assert.deepEqual(fs.readdirSync(r.workspace).sort(), ['pytest.ini', 'test_floor.py'])
+})

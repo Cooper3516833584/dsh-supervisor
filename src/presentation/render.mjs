@@ -9,14 +9,14 @@ export function receipt(text) {
 function concise(u, shown) {
   const groups = new Map()
   for (const g of u.gaps || []) {
-    if (shown.has(g.id)) {
+    if (!g.group && shown.has(g.id)) {
       groups.set(g.id, [])
       continue
     }
     shown.add(g.id)
-    const key = [g.kind, g.site, g.detail, ...(g.linked || [])].filter(Boolean).join(' ')
+    const key = [g.group, g.kind, g.site, g.detail, ...(g.linked || [])].filter(Boolean).join(' ')
     if (!groups.has(key)) groups.set(key, [])
-    groups.get(key).push(g.line + '=' + g.id)
+    groups.get(key).push(g.group ? g.line : g.line + '=' + g.id)
   }
   const warnings = (u.warnings || []).filter((w) => !u.gaps?.some((g) => g.kind === w))
   return [
@@ -61,6 +61,47 @@ function diagnostics(d) {
   }
   return [json(summary), ...[...groups].map(([details, ids]) => [details, ...ids].join('\n'))].join('\n')
 }
+export function inventoryLines(data, compact) {
+  if (!data) return []
+  const { headings, planning = [], ...meta } = data
+  const deferred = []
+  if (compact && Array.isArray(meta.aliases)) meta.aliases = meta.aliases.length
+  const result = [json(meta)]
+  let heading = ''
+  for (const [id, state, text, related] of planning) {
+    if (headings?.[id]) {
+      heading = headings[id]
+      result.push(heading)
+    }
+    if (
+      compact &&
+      /^#+\s+(?:file inventory|reference index|files inspected|module listing|test inventory|tests)\s*$/i.test(
+        heading,
+      ) &&
+      ['references_matched', 'reported'].includes(state) &&
+      !related?.length &&
+      !/missing|fail|warn|issue|gap|block|risk|unknown|unresolved|error|untested|not |skip|conflict/i.test(
+        text,
+      )
+    ) {
+      deferred.push(id)
+      continue
+    }
+    result.push(
+      [
+        id,
+        compact ? { references_matched: 'matched', reported: 'claim' }[state] || state : state,
+        text,
+        related ? '(updates ' + related.join(', ') + ')' : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
+    )
+  }
+  if (deferred.length)
+    result.push('Supporting inventory via dsh_read kind facts ids ' + deferred.join(' '))
+  return result
+}
 function renderEvent(e, opts) {
   const sections = {}
   const lines = (name, ...parts) => {
@@ -86,17 +127,7 @@ function renderEvent(e, opts) {
     e.progressCount ? 'Public progress records ' + e.progressCount : undefined,
     e.report,
     e.progress?.map((p) => (p.issue || p.milestone ? json(p) : p.text || json(p))).join('\n'),
-    e.inventory && json({ ...e.inventory, planning: undefined, headings: undefined }),
-    ...(e.inventory?.planning || []).map(
-      ([id, state, text, related]) =>
-        (e.inventory.headings?.[id] ? e.inventory.headings[id] + '\n' : '') +
-        id +
-        ' ' +
-        state +
-        ' ' +
-        text +
-        (related ? ' (updates ' + related.join(', ') + ')' : ''),
-    ),
+    ...inventoryLines(e.inventory, compact),
     e.deliveryId && 'Original public record ' + e.deliveryId,
   )
   lines(
@@ -105,6 +136,7 @@ function renderEvent(e, opts) {
     ...(e.diagnostics || []).map((d) => (compact ? diagnostics(d) : json(d))),
     e.replayedProbes && 'Fresh probes ' + json(e.replayedProbes),
     e.baselineFailures?.length ? 'Baseline acknowledgement ' + e.baselineFailures.join(' ') : null,
+    e.deferredReview && 'Review deferred ' + json(e.deferredReview),
     e.outsidePaths?.length ? 'Outside scope ' + json(e.outsidePaths) : null,
     e.drift && 'Drift ' + json(e.drift),
     e.uncovered?.length ? 'Uncovered ' + json(e.uncovered) : null,
@@ -150,10 +182,11 @@ function renderEvent(e, opts) {
               u.coverage &&
                 [u.coverage.testResult, u.coverage.behaviorCoverage, 'decision pending'].join(' · '),
               ...(u.gaps || []).map((g) =>
-                shown.has(g.id)
+                shown.has(g.id) && !g.group
                   ? g.id
                   : (shown.add(g.id),
-                    g.id +
+                    (g.group ? g.group + ' ' : '') +
+                      g.id +
                       ' ' +
                       g.kind +
                       ' ' +

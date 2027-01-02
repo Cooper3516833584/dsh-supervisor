@@ -307,6 +307,33 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
     v.kind = 'python'
     delete v.cases
   }
+  if (v?.kind === 'focused_tests' || (v?.kind === 'selected_tests' && v.paths)) {
+    const keys = (spec.checks || []).filter(
+      (k) => r.plan.checks[k]?.format === 'pytest' && (!v.check || k === v.check),
+    )
+    need(keys.length === 1, 'Select one registered pytest runner with verification.check')
+    const check = r.plan.checks[keys[0]]
+    const prefix =
+      check.cwd && check.cwd !== '.' ? check.cwd.replaceAll('\\', '/').replace(/\/$/, '') + '/' : ''
+    need(
+      Array.isArray(v.paths) &&
+        v.paths.length &&
+        v.paths.every(
+          (s) =>
+            typeof s === 'string' &&
+            s.startsWith(prefix) &&
+            !s.slice(prefix.length).startsWith('-') &&
+            s.split('::')[0].endsWith('.py'),
+        ),
+      'Use exact workspace-relative pytest files or file::test selectors',
+    )
+    v.kind = 'pytest'
+    v.cases = [...new Set(v.paths)]
+    v.selectors = v.cases.map((s) => s.slice(prefix.length))
+    v.checkKey = keys[0]
+    v.label = 'focused_tests'
+    pytestRunner(check, v.selectors)
+  }
   if (v?.kind === 'selected_tests') {
     const review = engine.store.load(r.id, p.reviewId)
     need(
@@ -454,13 +481,15 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
         ...(pytest && v.checkKey ? pytestRunner(r.plan.checks[v.checkKey], v.selectors) : { argv }),
         privateTemp: true,
         format: pytest ? 'pytest' : undefined,
-        timeoutSec: v.timeoutSec || 120,
+        timeoutSec:
+          v.timeoutSec || (pytest && v.checkKey && r.plan.checks[v.checkKey].timeoutSec) || 120,
       },
       temp,
     )
     return {
       ok:
         !!res.ok &&
+        (!pytest || res.tests?.passed > 0) &&
         !res.tests?.skipped &&
         (!v.expectedIds ||
           (res.tests?.cases.length === v.expectedIds.length &&
@@ -529,6 +558,17 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
     { id: record.id, ok: result.ok, artifact: record.artifact, replacesProbe: record.replacesProbe },
     false,
   )
+  if (v.label === 'focused_tests' && (a.view || r.view) === 'agent') {
+    const { tests, before, ...summary } = record
+    const cases = tests || []
+    return {
+      ...summary,
+      passed: cases.filter((x) => x.status === 'passed').length,
+      exceptions: cases.filter((x) => x.status !== 'passed'),
+      before: before && { ok: before.ok, code: before.code },
+      full: 'Read artifact with dsh_read kind artifact and artifactId.',
+    }
+  }
   return record
 }
 

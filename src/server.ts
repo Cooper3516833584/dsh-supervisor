@@ -9,6 +9,8 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { normalize, errorResponse } from './mcp/compatibility.mjs'
+import { onCompletion } from './usage.mjs'
+import { measurement } from './review/report.mjs'
 import { tools } from './tools.js'
 import { context, Store, uid, valid } from './storage.js'
 import { Engine } from './engine.js'
@@ -48,6 +50,7 @@ function worker() {
     clients = new Set<net.Socket>()
   let engine: Engine,
     idleSince = Date.now()
+  const observing = new Set<string>()
   const server = net.createServer((socket) => {
     clients.add(socket)
     const pending = new Map<string, AbortController>()
@@ -68,6 +71,25 @@ function worker() {
         const c = new AbortController()
         pending.set(id, c)
         const value = await engine.handle(m.name, m.args, c.signal)
+        if (
+          m.name === 'finish' &&
+          value?.state === 'DONE' &&
+          ctx.config.measurement?.finalizeOnNextOpen !== false
+        ) {
+          const run = [...engine.runs.values()].find((r) => r.dir === value.archive && r.closed)
+          if (run && !run.finalMeasurement && !observing.has(run.id)) {
+            observing.add(run.id)
+            onCompletion(ctx.thread, async () => {
+              if (
+                engine.runs.get(run.id) === run &&
+                !run.finalMeasurement &&
+                !engine.busy &&
+                fs.existsSync(run.dir)
+              )
+                await measurement(engine, run, { scope: 'turn', detail: 'full' })
+            })
+          }
+        }
         wire(socket, { id, value })
       } catch (e: any) {
         wire(socket, { id, error: e.message })
@@ -191,7 +213,7 @@ async function request(name: string, args: any, signal: AbortSignal) {
 }
 async function serve() {
   const server = new Server(
-    { name: 'dsh-supervisor', version: '2.10.0' },
+    { name: 'dsh-supervisor', version: '2.11.0' },
     { capabilities: { tools: {} } },
   )
   server.setRequestHandler(ListToolsRequestSchema, async () => ({

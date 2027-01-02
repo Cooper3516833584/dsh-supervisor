@@ -43,6 +43,76 @@ function findSession(root, id) {
   }
   return walk(root, 3)
 }
+// Only follow new records in the bound thread. Never keep a worker alive to collect metrics.
+export function onCompletion(
+  thread,
+  refresh,
+  sessions = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'),
+) {
+  let watch,
+    reading = false,
+    again = false,
+    stopped = false
+  const stop = () => {
+    stopped = true
+    watch?.close()
+  }
+  try {
+    const file = findSession(sessions, thread)
+    if (!file) return stop
+    let offset = fs.statSync(file).size
+    const update = async () => {
+      if (reading) {
+        again = true
+        return
+      }
+      reading = true
+      try {
+        do {
+          again = false
+          const size = fs.statSync(file).size
+          if (size < offset) return stop()
+          if (size === offset) continue
+          const input = fs.createReadStream(file, { start: offset, end: size - 1 })
+          let rest = '',
+            done = false
+          for await (const chunk of input) {
+            const rows = (rest + chunk.toString('latin1')).split('\n')
+            rest = rows.pop()
+            for (const line of rows) {
+              if (!line.includes('task_complete') && !line.includes('turn_aborted')) continue
+              try {
+                const event = JSON.parse(line)
+                if (
+                  event.type === 'event_msg' &&
+                  ['task_complete', 'turn_aborted'].includes(event.payload?.type)
+                )
+                  done = true
+              } catch {}
+            }
+          }
+          offset = size - rest.length
+          if (done && !stopped) {
+            stop()
+            await refresh()
+          }
+        } while (again && !stopped)
+      } catch {
+        stop()
+      } finally {
+        reading = false
+      }
+    }
+    watch = fs.watch(file, { persistent: false }, (event) =>
+      event === 'rename' ? stop() : void update(),
+    )
+    watch.on('error', stop)
+    void update()
+  } catch {
+    stop()
+  }
+  return stop
+}
 const sum = (rows, k) =>
   rows.length && rows.every((x) => Number.isSafeInteger(x[k]) && x[k] >= 0)
     ? rows.reduce((n, x) => n + x[k], 0)
@@ -167,7 +237,7 @@ export async function collect(thread, opts = {}) {
             ?.trim()
         record.truncated = /output (?:was )?truncated|truncated output|tokens truncated/i.test(text)
         record.error =
-          /Script failed|exited with code [1-9]|"isError":\s*true|Traceback \(most recent call last\)/i.test(
+          /Script failed|exited with code [1-9]|"isError":\s*true|"ok":\s*false,\s*"error"|Traceback \(most recent call last\)/i.test(
             text,
           )
       }
@@ -304,6 +374,20 @@ export async function collect(thread, opts = {}) {
         emptyHostWaits: obs.filter((x) => x.emptyWait).length,
         codeMode: counts(obs.filter((x) => x.code)),
         dshReferences: counts(obs.filter((x) => x.tools.length)),
+        byDshTool: Object.fromEntries(
+          [...new Set(obs.flatMap((x) => x.tools))].map((name) => {
+            const matching = obs.filter((x) => x.tools.includes(name))
+            return [
+              name,
+              {
+                references: matching.reduce((n, x) => n + x.tools.filter((t) => t === name).length, 0),
+                isolatedPossibleErrors: matching.filter(
+                  (x) => x.error && !x.shell && x.tools.length === 1,
+                ).length,
+              },
+            ]
+          }),
+        ),
         shell: counts(obs.filter((x) => x.shell)),
         reviewShell: obs.filter((x) => x.shell && ['review', 'integration'].includes(x.phase)).length,
         mixed: counts(obs.filter((x) => x.shell && x.tools.length)),

@@ -54,6 +54,34 @@ export function behaviorIndex(g) {
       }
     }
   }
+  // Match identical awaited endpoints even if the SDK does not expose a known effect type.
+  const asyncSites = new Map()
+  for (const [id, nodes] of g.nodes) {
+    if (test(id)) continue
+    const policies = nodes
+      .filter((n) => n.kind === 'Guard' && policy.test(n.name))
+      .map((n) => ({
+        line: n.line,
+        names: (n.name.match(/[A-Za-z_$][\w$]*/g) || []).filter((key) => policy.test(key)),
+      }))
+    const awaited = nodes.filter((n) => n.kind === 'Await')
+    for (const n of nodes) {
+      if (
+        n.kind !== 'Call' ||
+        (!n.target && !n.name.includes('.')) ||
+        !awaited.some((a) => a.line <= n.line && a.end >= n.line)
+      )
+        continue
+      const key = n.target || n.name
+      if (!n.target && /^(self|this)\./.test(key)) continue
+      put(asyncSites, key, {
+        id,
+        line: n.line,
+        key,
+        policies: new Set(policies.filter((p) => p.line <= n.line).flatMap((p) => p.names)),
+      })
+    }
+  }
   return (roots, contract, cases, assertions, lines, modified) => {
     const declared = uniq(
       [...(contract?.entryPoints || []), ...(contract?.identityResolvers || [])].flatMap((x) =>
@@ -134,6 +162,28 @@ export function behaviorIndex(g) {
           source.key,
           [source.id, ...registration.map((x) => x.site)],
         )
+      }
+    }
+    for (const [key, sites] of asyncSites) {
+      const protectedSites = sites.filter((x) => x.policies.size)
+      if (!protectedSites.length || !sites.some((x) => targets.has(x.id))) continue
+      for (const alternate of sites) {
+        const linked = uniq(
+          protectedSites
+            .filter(
+              (x) =>
+                x.id !== alternate.id &&
+                (targets.has(x.id) || targets.has(alternate.id)) &&
+                // A shared permission check cannot establish a separate policy.
+                x.policies.size > alternate.policies.size &&
+                [...alternate.policies].every((k) => x.policies.has(k)),
+            )
+            .map((x) => x.id),
+        )
+        if (!linked.length) continue
+        extra.add(alternate.id)
+        addPath({ id: linked[0], kind: 'ASYNC', key }, alternate, 'shared awaited operation')
+        gap('ALTERNATE_EFFECT_UNRESOLVED', alternate.id, alternate.line, key, linked)
       }
     }
     for (const id of focus) {
@@ -268,16 +318,41 @@ export function behaviorIndex(g) {
           .join(' '),
       )
       .join('\n')
-    for (const effect of contract?.forbiddenEffects || []) {
-      const key = effect.trim().toLowerCase()
-      const candidates = paths.filter((x) =>
-        [x.effect, x.effect.split(/::|\./).at(-1)].some((s) => s.toLowerCase() === key),
-      )
-      if (!candidates.length || !candidates.every((x) => x.negative && x.assertion === 'candidate'))
-        gap('NEGATIVE_ASSERTION_UNRESOLVED', contract.id, 0, effect)
+    for (const [field, negative] of [
+      ['forbiddenEffects', true],
+      ['expectedEffects', false],
+    ]) {
+      for (const effect of contract?.[field] || []) {
+        const bindings = contract.effectBindings?.find((x) => x.requirement === effect)?.endpoints || [
+          effect,
+        ]
+        for (const name of bindings) {
+          const key = name.trim().toLowerCase()
+          const matches = paths.filter((x) =>
+            [x.effect, x.effect.split(/::|\./).at(-1)].some((s) => s.toLowerCase() === key),
+          )
+          const kind = negative ? 'NEGATIVE_ASSERTION_UNRESOLVED' : 'EFFECT_ASSERTION_UNRESOLVED'
+          if (!matches.length) {
+            // Suggestions are navigation only. Never approve a prose match.
+            const words = (s) =>
+              s
+                .replace(/([a-z])([A-Z])/g, '$1 $2')
+                .toLowerCase()
+                .split(/[^a-z0-9]+/)
+                .filter((w) => w.length >= 4)
+            const tokens = new Set(words(name))
+            const possible = uniq(
+              paths.filter((x) => words(x.effect).some((w) => tokens.has(w))).map((x) => x.entry),
+            )
+            gap(kind, contract.id, 0, name, possible)
+          } else
+            for (const x of matches) {
+              if (x.assertion !== 'candidate' || (negative && !x.negative))
+                gap(kind, x.entry, x.line, name)
+            }
+        }
+      }
     }
-    if (contract?.expectedEffects?.length && !paths.some((x) => x.assertion === 'candidate'))
-      gap('EFFECT_ASSERTION_UNRESOLVED', contract.id, 0, contract.expectedEffects.join(', '))
     if (
       contract?.invariants.some((x) => /default|backward.compat/i.test(x)) &&
       !/default|compat/i.test(body)

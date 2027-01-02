@@ -15,9 +15,9 @@ Use the default agent view, including with requestId. Reserve structured for JSO
 
 ## Discovery and planning
 
-Review the public planning facts once. Reuse verified facts by ID and inspect only consequential uncertainties. Coordinate baselines through plan checks (pytest baselineMode adaptive or always). Finish external checks before submitting or changing the workspace. A reference match establishes location only. Verify important claims through dsh_inspect. Use dsh_read kind facts for sources and related claims. Address conflicts before relying on them.
+Review the public inventory once. Reuse facts by ID. Check consequential uncertainties with dsh_inspect or dsh_read kind facts. Resolve conflicting claims. Register baselines through plan checks (pytest baselineMode adaptive or always).
 
-Prefer one dsh_plan submit with discoveryReview, a [structured plan](references/planning.md) and dispatch. Supply concrete interfaces, ordered edits, state transitions, compatibility, error handling, boundaries, examples, tests and observable effects. Share confirmed facts by ID. Use ordered milestones with explicit checks inside one phase for coupled changes. Split phases at independent review boundaries. Run up to four independent workspaces concurrently.
+Prefer one dsh_plan submit with discoveryReview, a [structured plan](references/planning.md) and dispatch. Specify interfaces, ordered edits, compatibility, failure paths, alternate entries, examples, forbidden effects and independent checks. Map human requirements to known endpoints with effectBindings. Use milestones within a phase for coupled work. Split at independent review boundaries. Run up to four independent workspaces concurrently.
 
 ## Execution
 
@@ -33,11 +33,13 @@ If the host yields a running cell, wait on that same cell with the longest suppo
 
 ## Acceptance and repair
 
-Check sections, units and End markers. If the host omits content, recover only missing sections or units with dsh_read resume_delivery. Review every pending obligation, failure and gap. Check alternate entries, identity, policy before effects, compatibility and negative assertions per forbidden effect. Green tests alone cannot establish coverage.
+Check sections, units and End markers. Recover missing parts with dsh_read resume_delivery. Resolve scope violations before detailed review. Inspect pending units, failures and behavior groups. Check alternate entries, identity, guards before effects, defaults, regression assertions and compatibility. Green tests alone cannot establish coverage.
 
-Batch [targeted inspection](references/inspection.md). Use proof_index for missing locations, include sites, cases or prior as needed. Inspect relevant source and assertions directly. Use [independent probes](references/verification.md) for unresolved behavior. Prefer scoped queries over broad source dumps. Read full evidence whenever needed. Use shell for unsupported checks, integration or takeover.
+Batch [inspection](references/inspection.md). Start from delivered evidence. Use review_paths for unresolved B groups, include source for exact sites or proof_index for missing locations. Verify relevant code and assertions. Prefer isolated [probes and focused_tests](references/verification.md) over shell reruns. Expand evidence whenever needed. Use shell for unsupported checks, integration or takeover.
 
-Send dsh_decide with delivery and [verified](references/review.md) groups of units and a concrete finding. Evidence IDs link automatically. For manual verification add source (file:line) and address all gaps. Group only shared conclusions. Include verified groups with defects on reject. Checkpoint completed groups once during long reviews. Recheck changed inputs and regressions. Prior findings guide review only. Skip inherited units unless assumptions changed. On REVIEW_INCOMPLETE send the draft and corrections only. After three failed repairs take over just the affected phase and recheck it.
+Use dsh_decide with delivery and [verified](references/review.md) groups of units and a concrete finding. Evidence links automatically. Address each B group with targeted probes or coverage entries naming groups, source and finding. Share only genuinely identical findings. Preserve completed work with checkpoint or verified on reject. Recheck changed inputs and regressions. Skip inherited units unless assumptions changed. On REVIEW_INCOMPLETE submit the draft and missing corrections only.
+
+Reject in-scope defects together with actual, expected, fix and regression. Let the call collect the repair. Correct non-dispatched requests in place. Reserve supersede for authorized extra scope. Never combine inherit and phase. After three unsuccessful dispatched repairs take over just the affected phase and recheck it.
 
 ## Finish
 

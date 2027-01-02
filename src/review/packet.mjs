@@ -1,3 +1,4 @@
+import { obligations } from './paths.mjs'
 import { fingerprint } from '../checks.mjs'
 const unique = (a) => [...new Set(a)]
 const hot =
@@ -54,7 +55,9 @@ export function packet(review, index, r) {
     const row = {
       id: u.id,
       coverage: u.behavior?.status,
-      gaps: u.behavior?.gaps?.length ? u.behavior.gaps : undefined,
+      gaps: u.behavior?.gaps?.length
+        ? obligations(u).flatMap((b) => b.gaps.map((g) => ({ ...g, group: b.id })))
+        : undefined,
       title: u.title,
       invariant: u.invariant,
       retained: u.retained,

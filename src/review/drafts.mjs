@@ -18,7 +18,19 @@ export function mergeDraft(p, a) {
     ...a,
     note: a.note || d.input.note,
     manualEvidence: a.manualEvidence || d.input.manualEvidence,
-    manual: [...keep(d.input.manual), ...(a.manual || [])],
+    manual: [
+      ...keep(d.input.manual),
+      ...(d.input.manual || []).filter(
+        (m) =>
+          m.groups &&
+          m.units.every((k) => replace.has(k)) &&
+          !a.manual?.some(
+            (n) =>
+              n.units.some((k) => m.units.includes(k)) && n.groups?.some((g) => m.groups.includes(g)),
+          ),
+      ),
+      ...(a.manual || []),
+    ],
     reviews: [...keep(d.input.reviews), ...(a.reviews || [])],
   }
 }
@@ -57,10 +69,16 @@ export function partialReview(store, r, p, a, error) {
         manual.push(...related)
         seen.add(id)
       } catch (err) {
+        if (err.groups?.length && !seen.has(id)) {
+          // Retry only the uncovered groups against the same immutable review.
+          groups.push(scope(x, id))
+          manual.push(...(a.manual || []).filter((m) => m.units.includes(id)).map((m) => scope(m, id)))
+        }
         missing.push({
           units: [id],
           reason: err.message,
           invalid: err.invalid,
+          groups: err.groups,
           bundle: v.units.find((u) => u.id === id)?.bundle,
         })
       }

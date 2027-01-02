@@ -103,3 +103,7 @@ Ask discovery for entry points, permissions, isolation keys, configuration prece
 Separate changes that have independent acceptance criteria. Keep one invariant and all of its callers together when a partial change would break behavior. Specify files, symbols, signatures, data flow, error paths, negative examples and expected assertions. Carry explicit dependencies across phases. Run the affected tests per phase and the necessary integration checks at the end. Do not repeat the entire suite when the evidence already establishes the same result on the same snapshot.
 
 For a plain command use argv and omit format or use exit_code. For pytest use a conventional invocation such as ["python","-B","-m","pytest","-q","tests"]. Check preflight warnings. For custom selection choose an explicit baseline before dispatch. Preserve the original command through repairs.
+
+## Effect contracts
+
+Keep explicit invariants for every contract. Identify alternate callers, identity resolvers and observable endpoints. Use concrete endpoint names in expectedEffects or forbiddenEffects when known. For prose requirements add effectBindings such as [{"requirement":"No writes while inactive","endpoints":["store.put","audit.append"]}]. Copy the corresponding requirement exactly. Each endpoint requires its own evidence. Leave unknown endpoints unresolved for inspection.

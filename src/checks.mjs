@@ -200,7 +200,7 @@ function privateBase(args, base) {
       i++
     } else if (!args[i].startsWith('--basetemp=')) clean.push(args[i])
   }
-  clean.push('--basetemp=' + base)
+  clean.push('--basetemp=' + base, '-o', 'cache_dir=' + path.join(path.dirname(base), 'cache'))
   return clean
 }
 

@@ -15,13 +15,25 @@ const concise = {
       z.strictObject({
         units: arr.min(1),
         evidence: arr.min(1).optional(),
+        coverage: z
+          .array(
+            z.strictObject({ groups: arr.min(1), source: s.trim().min(1), finding: s.trim().min(12) }),
+          )
+          .optional(),
         source: s.trim().min(1).optional(),
         finding: s.trim().min(12),
       }),
     )
     .optional(),
   manual: z
-    .array(z.strictObject({ units: arr.min(1), source: s.trim().min(1), finding: s.trim().min(12) }))
+    .array(
+      z.strictObject({
+        units: arr.min(1),
+        groups: arr.min(1).optional(),
+        source: s.trim().min(1),
+        finding: s.trim().min(12),
+      }),
+    )
     .optional(),
 }
 const run = { runId: s.optional(), delivery: s.optional(), ackThrough: n.optional() }
@@ -49,6 +61,7 @@ const query = {
     .enum([
       'review',
       'proof_index',
+      'review_paths',
       'proof',
       'behavior',
       'entrypoints',
@@ -190,7 +203,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   inspect: [
-    'Use proof_index with units or contract for evidence by file. Include sites or cases for IDs. Use proof with selected IDs, full true to expand whole bundles. Batch related queries.',
+    'Use review_paths with units or B ids for behavior, include source, assertions or effects. Use proof_index for sites. Full true expands proof bundles.',
     {
       ...run,
       ...query,
@@ -252,7 +265,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   review: [
-    'Checkpoint verified units, verify gaps, run trusted probes or recheck after drift. For a harness error use replacesProbe and correction with the corrected probe.',
+    'Use focused_tests with verification.paths (pytest files or node IDs) in an isolated copy. Checkpoint findings, verify_gap, probe or recheck after drift.',
     {
       ...phase,
       action: z
@@ -265,6 +278,7 @@ const types: Record<string, [string, any]> = {
           'failed_cases',
           'changed_tests',
           'selected_tests',
+          'focused_tests',
           'function_cases',
           'integration',
           'compare',
@@ -284,7 +298,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   decide: [
-    'Submit verified groups with units and a concrete finding. Supply source for manual review or let the supervisor link inspected evidence. Include verified groups on reject.',
+    'Use verified with units and finding. For multiple B groups supply coverage [{groups,source,finding}] per behavior. Reject with defects to start repair directly.',
     {
       ...phase,
       dispatch: arr.min(1).max(4).optional().describe('On acceptance dispatch the next ready phases.'),

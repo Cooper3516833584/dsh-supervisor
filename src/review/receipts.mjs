@@ -69,7 +69,7 @@ export function deliver(r, p, e, review, compact) {
             prior: previous,
             testEvidence: u.testEvidence,
             tests: u.tests,
-            gapIds: u.gaps?.map((g) => g.id),
+            gapIds: [...new Set((u.gaps || []).map((g) => g.group || g.id))],
           }
         : u,
     )
@@ -113,4 +113,20 @@ export function focusDelivery(e) {
         u.focus = u.focus.filter((id) => id in e.proof)
       }
   }
+}
+
+// Keep the complete immutable delivery, including every unexpected file.
+// Scope violations prevent approval. Defer detailed unit review until scope is clean.
+export function scopeBlock(event) {
+  if (!event.outsidePaths?.length) return false
+  const outside = new Set(event.outsidePaths)
+  event.deferredReview = { units: event.units?.length || 0, unexpected: outside.size }
+  event.units = []
+  event.proof = {}
+  delete event.sourceIndex
+  event.edits = event.edits?.filter((row) => !row.some((x) => outside.has(x)))
+  event.uncovered = event.uncovered?.filter((x) => !outside.has(x))
+  event.next =
+    'Scope blocked. Identify unexpected paths before rechecking. Read original delivery for all units. Never discard user files.'
+  return true
 }

@@ -253,8 +253,15 @@ try {
             evidenceId: ev.evidenceId,
             reviews,
             note: 'The scalar formatter is verified. Complete the second fixture requirement in the same session.',
-            markdown:
-              'Keep the verified scalar function in format.js unchanged. Add module.exports.many = values => values.map(module.exports) in format.js for array inputs. Do not change any other files. Test with [" a ",null] expecting ["A",""]. Report the result and stop.',
+            defects: [
+              {
+                actual: 'Array support is still missing in format.js.',
+                expected: 'The scalar API must stay unchanged and array inputs must format each value.',
+                fix: 'Add module.exports.many = values => values.map(module.exports) in format.js. Do not change any other file.',
+                regression:
+                  'Check [" a ",null] gives ["A",""]. Preserve scalar behavior. Report results.',
+              },
+            ],
           })
           repaired = true
           continue

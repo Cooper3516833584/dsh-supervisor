@@ -27,6 +27,42 @@ export function errorResponse(error) {
     code: format ? 'INVALID_CHECK_FORMAT' : error?.issues ? 'INVALID_ARGUMENT' : 'OPERATION_FAILED',
     message,
   }
+  const rules = [
+    [
+      'Conflicting supersede fields',
+      'ARGUMENT_CONFLICT',
+      {
+        conflicts: ['inherit', 'phase'],
+        remove: ['phase'],
+        keep: ['inherit', 'additionalTargets', 'remainingWork'],
+      },
+    ],
+    ['Supply additionalTargets', 'MISSING_FIELD', { field: 'additionalTargets' }],
+    ['Supply remainingWork', 'MISSING_FIELD', { field: 'remainingWork' }],
+    [
+      'Require additional scope',
+      'IN_SCOPE_REPAIR',
+      { suggestion: 'Keep this delivery. Use dsh_decide reject with defects only.' },
+    ],
+    [
+      'Use defects with reject',
+      'INVALID_REPAIR',
+      { suggestion: 'Use decision reject, current delivery and defects. Omit stale evidenceId.' },
+    ],
+    ['Supply behavioral invariants', 'MISSING_FIELD', { field: 'verification.contracts[].invariants' }],
+    ['Replace placeholder', 'INVALID_REPAIR', {}],
+    ['Missing host thread', 'HOST_BINDING_REQUIRED', { field: 'hostThreadId' }],
+    ['Write a concrete brief', 'INVALID_BRIEF', { field: 'markdown' }],
+  ]
+  for (const [prefix, code, fields] of rules)
+    if (message.includes(prefix))
+      return {
+        ok: false,
+        dispatched: false,
+        retryable: true,
+        error: { code, message, ...fields },
+        next: 'Correct only the indicated arguments. No repair started. Do not take over implementation.',
+      }
   if (format)
     Object.assign(info, {
       field: message.split(' at ')[1],

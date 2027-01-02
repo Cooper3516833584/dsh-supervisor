@@ -427,7 +427,10 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
             )
           })
     if (coverage) {
-      item.dependencies = coverage.dependencies
+      item.dependencies = unique([
+        ...coverage.dependencies,
+        ...coverage.gaps.map((x) => x.site).filter((k) => k?.includes('::')),
+      ]).sort()
       for (const gap of coverage.gaps) {
         if (gap.line) gap.source = excerpt(gap.site.split('::')[0], gap.line)
         warnings.push(gap.kind)

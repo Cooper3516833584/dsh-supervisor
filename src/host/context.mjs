@@ -94,7 +94,11 @@ export function resolveRequest(engine, name, input) {
       a.phases = ready
     }
     if (name === 'review') {
-      if (['failed_cases', 'changed_tests', 'selected_tests', 'function_cases'].includes(a.action)) {
+      if (
+        ['failed_cases', 'changed_tests', 'selected_tests', 'focused_tests', 'function_cases'].includes(
+          a.action,
+        )
+      ) {
         a.verification = { ...a.verification, kind: a.action }
         a.action = 'probe'
       }
@@ -107,6 +111,7 @@ export function resolveRequest(engine, name, input) {
       if (a.verified) {
         a.manual = [
           ...(a.manual || []),
+          ...a.verified.flatMap((x) => (x.coverage || []).map((m) => ({ ...m, units: x.units }))),
           ...a.verified
             .filter((x) => x.source)
             .map(({ units, source, finding }) => ({ units, source, finding })),
