@@ -1,5 +1,5 @@
 import { behaviorIndex } from '../analysis/behavior.mjs'
-import { sourceId } from './canonical.mjs'
+import { sourceId, sourceAnchors } from './canonical.mjs'
 import { ordered } from './canonical.mjs'
 import { dependencyIndex } from './fingerprints.mjs'
 import { packet } from './packet.mjs'
@@ -106,22 +106,29 @@ export function graph(entries, config = {}) {
 export function inventory(report, entries, index = {}) {
   const facts = [],
     seen = new Set(),
-    files = Object.keys(entries)
+    files =
+      index.manifest ||
+      new Set([
+        ...Object.keys(entries),
+        ...(index.paths || []),
+        ...(index.unavailable || []),
+        ...(index.restricted || []),
+      ])
   for (const m of report
     .replaceAll('\\', '/')
     .matchAll(
-      /(?:^|[\s\x60(\[])(?:\.\/)?((?:[a-zA-Z0-9_.-]+\/)*[\w.-]+\.(?:json|pyi?|[cm]?[jt]sx?|ya?ml|mdx?)(?:\.example)?)(?![\w.-])(?:::(\w+(?:\.\w+)*))?(?::(\d+))?/gim,
+      /(?:^|[\s\x60(\[])(?:\.\/)?((?:[a-zA-Z0-9_.-]+\/)*[\w.-]+\.(?:json|toml|ini|env|pyi?|[cm]?[jt]sx?|ya?ml|mdx?)(?:\.example)?)(?![\w.-])(?:::(\w+(?:\.\w+)*))?(?::(\d+))?/gim,
     )) {
     const [, file, name, line] = m
     const key = [file, name, line].join('|')
     if (seen.has(key)) continue
     seen.add(key)
-    const exact = Object.hasOwn(entries, file)
-    const paths = exact ? [file] : files.filter((f) => f.endsWith('/' + file))
+    const exact = files.has(file)
+    const paths = exact ? [file] : [...files].filter((f) => f.endsWith('/' + file))
     const resolved = paths.length === 1 ? paths[0] : undefined
     const symbols =
       resolved && name
-        ? entries[resolved].filter(
+        ? (entries[resolved] || []).filter(
             ([kind, s]) => (definition(kind) || kind === 'Binding' || kind === 'Import') && s === name,
           )
         : []
@@ -139,9 +146,9 @@ export function inventory(report, entries, index = {}) {
       ''
     const planned = /^(?:#+\s*|[-*]\s*)?(?:planned|proposed|new file|additions?)\b/i.test(context)
     const runtime = /^(?:#+\s*|[-*]\s*)?runtime\b/i.test(context)
-    const status = index.restricted?.includes(file)
+    const status = index.restricted?.includes(resolved || file)
       ? 'RESTRICTED'
-      : index.unavailable?.includes(file)
+      : index.unavailable?.includes(resolved || file)
         ? 'UNAVAILABLE'
         : !resolved && !paths.length && planned
           ? 'PLANNED'
@@ -292,6 +299,7 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
       if (!u.roots.size) u.roots.add(fn(x.file, ''))
     }
   const behavior = behaviorIndex(g)
+  const anchor = sourceAnchors(g, fingerprint)
   const previous = p.unitReviews || {}
   const units = [],
     evidence = {},
@@ -340,6 +348,7 @@ export function assemble(r, p, spec, e, review, index, after, raw) {
         line,
         end,
         side,
+        anchor: side === 'after' ? anchor(file, source, line, end) : undefined,
         text: scrub(source.slice(line - 1, end).join('\n')),
       })
       refs.add(key)

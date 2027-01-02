@@ -7,8 +7,20 @@ export function resolveRequest(engine, name, input) {
   const a = { ...input }
   const result = (list) => ({ selection: { state: 'SELECTION_REQUIRED', available: list } })
   if (name === 'begin') {
-    a.view ??= a.requestId ? 'structured' : 'agent'
+    a.view ??= 'agent'
   } else if (!['status', 'storage', 'compare'].includes(name)) {
+    if (
+      name === 'read' &&
+      (a.kind === 'resume_delivery' ||
+        (a.kind === 'delivery' && (a.section || a.units || a.file || a.ids)))
+    ) {
+      a.view ??= 'agent'
+      need(
+        a.view === 'agent' || !(a.receivedSections || a.section || a.units || a.file || a.ids),
+        'Use agent view for filtered delivery recovery',
+      )
+      if ((a.file || a.ids) && !a.section) a.section = 'proof'
+    }
     if (name === 'plan' && a.discoveryReview) {
       need(!a.delivery || a.delivery === a.discoveryReview.delivery, 'Conflicting discovery')
       a.delivery = a.discoveryReview.delivery
@@ -91,8 +103,15 @@ export function resolveRequest(engine, name, input) {
     }
     if (name === 'discover') a.markdown ??= inventoryBrief + '\n' + r.goal
     if (['plan', 'dispatch'].includes(name)) a.expectedRevision ??= r.rev
-    if (name === 'decide' || name === 'plan') {
-      if (a.verified)
+    if (name === 'decide' || name === 'plan' || (name === 'review' && a.action === 'checkpoint')) {
+      if (a.verified) {
+        a.manual = [
+          ...(a.manual || []),
+          ...a.verified
+            .filter((x) => x.source)
+            .map(({ units, source, finding }) => ({ units, source, finding })),
+        ]
+        if (!a.manual.length) delete a.manual
         a.reviews = [
           ...(a.reviews || []),
           ...a.verified.map((x) => ({
@@ -102,6 +121,7 @@ export function resolveRequest(engine, name, input) {
             finding: x.finding,
           })),
         ]
+      }
       if (a.manual) a.manualEvidence ??= a.manual.map((x) => x.source + ' ' + x.finding).join('\n')
       if (a.defects)
         a.defects = a.defects.map((d) => ({

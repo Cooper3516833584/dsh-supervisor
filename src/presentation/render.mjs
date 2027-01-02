@@ -18,10 +18,16 @@ function renderEvent(e, opts) {
     e.progressCount ? 'Public progress records ' + e.progressCount : undefined,
     e.report,
     e.progress?.map((p) => (p.issue || p.milestone ? json(p) : p.text || json(p))).join('\n'),
-    e.inventory && json({ ...e.inventory, planning: undefined }),
+    e.inventory && json({ ...e.inventory, planning: undefined, headings: undefined }),
     ...(e.inventory?.planning || []).map(
       ([id, state, text, related]) =>
-        id + ' ' + state + ' ' + text + (related ? ' (updates ' + related.join(', ') + ')' : ''),
+        (e.inventory.headings?.[id] ? e.inventory.headings[id] + '\n' : '') +
+        id +
+        ' ' +
+        state +
+        ' ' +
+        text +
+        (related ? ' (updates ' + related.join(', ') + ')' : ''),
     ),
     e.deliveryId && 'Original public record ' + e.deliveryId,
   )
@@ -41,6 +47,10 @@ function renderEvent(e, opts) {
   lines('changes', ...(e.edits || []).map((row) => row.join(' ')))
   lines(
     'contracts',
+    e.sourceIndex &&
+      'Additional source via dsh_read kind delivery section proof with units, file or ids. Excerpts by file ' +
+        json(e.sourceIndex),
+    e.relocated && 'Current locations ' + json(e.relocated),
     e.reuse && 'Evidence available via dsh_read delivery or dsh_inspect proof. ' + json(e.reuse),
     e.inheritedUnits?.length ? 'Retained ' + e.inheritedUnits.join(' ') : null,
     ...units.map((u) =>
@@ -53,6 +63,7 @@ function renderEvent(e, opts) {
               u.basis.join(' ') +
               ' ' +
               u.title +
+              (u.testEvidence ? ' Tests ' + u.testEvidence : '') +
               (u.gapIds?.length ? ' · unresolved ' + u.gapIds.join(' ') : ''),
           ].join('')
         : [
@@ -82,7 +93,8 @@ function renderEvent(e, opts) {
                     ' ' +
                     g.detail +
                     ' ' +
-                    g.linked.join(' ')),
+                    g.linked.join(' ') +
+                    (g.source ? ' ' + g.source : '')),
             ),
             u.invariant?.join('\n'),
             u.delta?.length ? 'Delta ' + u.delta.join(', ') : null,
@@ -103,7 +115,12 @@ function renderEvent(e, opts) {
   lines(
     'proof',
     ...Object.entries(e.proof || {})
-      .filter(([id]) => !opts.units || used.has(id))
+      .filter(
+        ([id, item]) =>
+          (!opts.units || used.has(id)) &&
+          (!opts.file || item.file === opts.file) &&
+          (!opts.ids || opts.ids.includes(id)),
+      )
       .map(([id, item]) =>
         item.text
           ? id +
@@ -120,6 +137,21 @@ function renderEvent(e, opts) {
           : id + ' ' + json(item),
       ),
   )
+  if (opts.ids)
+    need(
+      opts.ids.every((id) => Object.hasOwn(e.proof || {}, id)),
+      'Unknown proof ID in delivery',
+    )
+  if (opts.file)
+    need(
+      Object.values(e.proof || {}).some((x) => x.file === opts.file),
+      'Unknown proof file in delivery',
+    )
+  if (opts.receivedSections)
+    need(
+      opts.receivedSections.every((k) => Object.hasOwn(sections, k)),
+      'Unknown received section',
+    )
   const names = Object.keys(sections).filter((k) => sections[k])
   if (opts.section)
     need(

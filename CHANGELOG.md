@@ -1,3 +1,11 @@
+# 2.9.0
+
+- Decouple request IDs from agent rendering. JSON clients must explicitly select structured view. Preserve full archived evidence and enable targeted recovery.
+- Index deferred proof by source file, retain unresolved sites and track unambiguous source moves separately from verification.
+- Add review checkpoints, inline scoped findings, current failure IDs in repair evidence, and controlled correction of Python harness signature errors.
+- Resolve short configuration names against the snapshot manifest, clarify steering availability, coordinate baseline guidance and track host waits and resumed turns.
+- Exercise both views, recovery and independent review in the real Codex tool router.
+
 # 2.8.0
 
 - Verify source copies and restore proven omissions within a discovery run. Combine inventory collection and explicit plan approval.

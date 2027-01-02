@@ -1,3 +1,4 @@
+import { sourceId } from './canonical.mjs'
 import { fingerprint } from '../checks.mjs'
 // Keep the original event immutable. Only shorten the live agent view on subsequent deliveries.
 export function deliver(r, p, e, review, compact) {
@@ -11,24 +12,42 @@ export function deliver(r, p, e, review, compact) {
     repeated = [],
     unconfirmed = new Set()
   for (const u of e.units || []) {
-    const key = fingerprint([u.basis, u.status, u.focus, u.warnings, u.gaps])
+    const key = fingerprint([
+      u.basis,
+      u.title,
+      u.invariant,
+      u.level,
+      u.status,
+      u.focus,
+      u.warnings,
+      u.gaps,
+      u.coverage,
+      u.signals,
+      u.testEvidence,
+      u.effects,
+    ])
     const prior = previousUnits[u.id]
     book.units[u.id] = { key, delivery: e.delivery }
     if (prior?.key === key && !p.failedUnits?.includes(u.id)) pending.push(u.id)
   }
   for (const [id, value] of Object.entries(e.proof || {})) {
-    const hash = fingerprint(value)
+    const hash = fingerprint(value.anchor ? sourceId(value) : value)
     const prior = book.proof[id]
     if (prior?.hash === hash && !compact)
       metrics.repeatedEvidenceBytes =
         (metrics.repeatedEvidenceBytes || 0) + Buffer.byteLength(JSON.stringify(value))
     if (prior?.hash === hash && compact) {
+      if (value.anchor && prior.line !== value.line) {
+        ;(e.relocated ??= []).push([id, value.file, value.line, value.end])
+        prior.line = value.line
+        metrics.relocatedProof = (metrics.relocatedProof || 0) + 1
+      }
       repeated.push(id)
       if (prior.state === 'sent') unconfirmed.add(prior.delivery)
       delete e.proof[id]
       continue
     }
-    book.proof[id] = { hash, delivery: e.delivery, state: 'sent', review: e.reviewId }
+    book.proof[id] = { hash, line: value.line, delivery: e.delivery, state: 'sent', review: e.reviewId }
   }
   if (compact && previous && (pending.length || repeated.length)) {
     const same = book.snapshot === review.workspaceFingerprint
@@ -48,6 +67,8 @@ export function deliver(r, p, e, review, compact) {
             basis: u.basis,
             status: u.status,
             prior: previous,
+            testEvidence: u.testEvidence,
+            tests: u.tests,
             gapIds: u.gaps?.map((g) => g.id),
           }
         : u,
@@ -71,5 +92,25 @@ export function received(p, a) {
       item.state === 'sent'
     )
       item.state = 'received'
+  }
+}
+
+// Only send unresolved sites inline. All other source remains addressable by
+// unit, file or ID in the immutable event. Never mark omitted excerpts as seen.
+export function focusDelivery(e) {
+  if (!e.units?.length || !e.proof) return
+  const inline = new Set(e.units.flatMap((u) => (u.gaps || []).map((g) => g.source)))
+  const files = new Map()
+  for (const [id, v] of Object.entries(e.proof)) {
+    if (!v?.file || !v.text || inline.has(id)) continue
+    files.set(v.file, (files.get(v.file) || 0) + 1)
+    delete e.proof[id]
+  }
+  if (files.size) {
+    e.sourceIndex = [...files]
+    for (const u of e.units)
+      if (u.focus) {
+        u.focus = u.focus.filter((id) => id in e.proof)
+      }
   }
 }

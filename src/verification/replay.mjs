@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import fs from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
@@ -247,6 +248,19 @@ export function acceptance(e, a, policy = {}) {
     a.acknowledgedBaselineFailures.every((k) => ids.includes(k))
   )
 }
+// Only a Python binding error at the harness call site is eligible. A traceback
+// ending in product code, an assertion failure or a failed test remains blocking.
+export function signatureFailure(result) {
+  if (result.ok || result.code !== 1 || result.before || result.tests) return false
+  const detail = (result.detail || '').trim()
+  const last = [...detail.matchAll(/^\s*File "([^"]+)", line \d+/gm)].at(-1)
+  return (
+    last?.[1] === '<string>' &&
+    /^TypeError: [\w.]+\(\) (?:takes .*arguments? but .* (?:was|were) given|got an unexpected keyword argument .+|missing .*required .*argument.*|got multiple values for argument .+)$/.test(
+      detail.split('\n').at(-1),
+    )
+  )
+}
 export async function probe(engine, r, p, spec, a, rerunning = false) {
   const started = Date.now()
   need(
@@ -366,6 +380,31 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
     return files
   }
   const files = await check()
+  let replaced
+  if (a.replacesProbe != null) {
+    replaced = p.probes?.find((x) => x.id === a.replacesProbe)
+    need(
+      !rerunning &&
+        replaced?.signatureError &&
+        !replaced.replacedBy &&
+        !replaced.ok &&
+        replaced.evidenceId === a.evidenceId &&
+        replaced.snapshot === e.fingerprint &&
+        replaced.contract === a.contract &&
+        replaced.gap === a.gap &&
+        v.kind === 'python' &&
+        replaced.label === (v.label || '') &&
+        a.correction?.trim().length >= 12,
+      'Replace only a current harness signature error with the same target and a correction explanation',
+    )
+    const original = engine.store.load(r.id, replaced.artifact).verification
+    need(
+      v.source &&
+        v.source !== original.source &&
+        signatureChecks(original.source, v.source, replaced.detail),
+      'Keep the original probe assertions and correct the invocation',
+    )
+  }
   const identity = fingerprint([
     a.contract,
     a.gap,
@@ -380,6 +419,7 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
   ])
   if (
     !rerunning &&
+    !replaced &&
     v.reuse !== false &&
     ['configuration_matrix', 'callback_cases', 'effect_assertion', 'state_transition'].includes(
       v.label,
@@ -462,6 +502,9 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
       v.reuse !== false
     ),
     identity,
+    signatureError: (v.kind === 'python' && signatureFailure(result)) || undefined,
+    replacesProbe: replaced?.id,
+    correction: replaced ? scrub(a.correction) : undefined,
     gap: a.gap,
     replayed: rerunning,
     id: 'P' + randomUUID(),
@@ -477,7 +520,48 @@ export async function probe(engine, r, p, spec, a, rerunning = false) {
     ...record,
     verification: { ...v, source: scrub(v.source) },
   })
+  if (record.ok && replaced) replaced.replacedBy = record.id
   ;(p.probes ??= []).push(record)
-  engine.emit(r, p, 'probe', { id: record.id, ok: result.ok, artifact: record.artifact }, false)
+  engine.emit(
+    r,
+    p,
+    'probe',
+    { id: record.id, ok: result.ok, artifact: record.artifact, replacesProbe: record.replacesProbe },
+    false,
+  )
   return record
+}
+
+// Parse only. Compare the whole Python AST with arguments to the failing
+// callable erased. Preserve assertion polarity, expected values and call count.
+export function signatureChecks(before, after, detail) {
+  const name = detail
+    .trim()
+    .split('\n')
+    .at(-1)
+    ?.match(/^TypeError: (?:\w+\.)*(\w+)\(\)/)?.[1]
+  if (!name || typeof before !== 'string') return false
+  const code = [
+    'import ast,json,sys',
+    'name,old,new=json.loads(sys.stdin.buffer.read())',
+    'def shape(src):',
+    ' tree=ast.parse(src)',
+    ' calls=checks=0',
+    ' for n in ast.walk(tree):',
+    '  if isinstance(n,(ast.Assert,ast.Raise)): checks+=1',
+    '  if isinstance(n,ast.Call) and (getattr(n.func,"id",None) or getattr(n.func,"attr",None)) == name:',
+    '   calls+=1',
+    '   n.args=[]',
+    '   n.keywords=[]',
+    ' assert calls and checks',
+    ' return ast.dump(tree)',
+    'sys.exit(0 if shape(old)==shape(new) else 1)',
+  ].join('\n')
+  return (
+    spawnSync('python', ['-I', '-B', '-S', '-c', code], {
+      windowsHide: true,
+      input: JSON.stringify([name, before, after]),
+      timeout: 10000,
+    }).status === 0
+  )
 }

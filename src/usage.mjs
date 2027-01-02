@@ -122,6 +122,7 @@ export async function collect(thread, opts = {}) {
           t,
           turn: active,
           code,
+          hostWait: p.name === 'wait' && !direct,
           tools,
           activity: /reconcile_preparation/.test(text)
             ? 'PREPARATION_RECOVERY'
@@ -157,6 +158,13 @@ export async function collect(thread, opts = {}) {
             ? p.output
             : ''
         record.output = text.length
+        record.emptyWait =
+          record.hostWait &&
+          /Script running with cell ID/.test(text) &&
+          !text
+            .split(/Output:\s*/)
+            .at(-1)
+            ?.trim()
         record.truncated = /output (?:was )?truncated|truncated output|tokens truncated/i.test(text)
         record.error =
           /Script failed|exited with code [1-9]|"isError":\s*true|Traceback \(most recent call last\)/i.test(
@@ -195,6 +203,9 @@ export async function collect(thread, opts = {}) {
       if (p.type === 'task_complete' || p.type === 'turn_aborted') {
         v.end = t
         v.aborted = p.type === 'turn_aborted'
+        if (p.error)
+          v.failure =
+            typeof p.error.codex_error_info === 'string' ? p.error.codex_error_info : 'task_error'
         active = ''
       }
       turns.set(id, v)
@@ -228,7 +239,9 @@ export async function collect(thread, opts = {}) {
         )
         .map(([id]) => id)
   const complete =
-    selected.length > 0 && selected.every((id) => turns.get(id)?.end && !turns.get(id).aborted)
+    selected.length > 0 &&
+    selected.every((id) => turns.get(id)?.end && !turns.get(id).aborted) &&
+    !turns.get(selected.at(-1))?.failure
   const full = ['turn', 'task'].includes(scope) || turn
   const included = rows.filter((x) =>
     full ? selected.includes(x.id) : x.t >= start && x.t <= end && (!phaseId || x.phaseId === phaseId),
@@ -287,6 +300,8 @@ export async function collect(thread, opts = {}) {
     ? {
         scope: full ? 'containing turns' : 'run time window',
         ...counts(obs),
+        hostWaits: obs.filter((x) => x.hostWait).length,
+        emptyHostWaits: obs.filter((x) => x.emptyWait).length,
         codeMode: counts(obs.filter((x) => x.code)),
         dshReferences: counts(obs.filter((x) => x.tools.length)),
         shell: counts(obs.filter((x) => x.shell)),
@@ -333,7 +348,21 @@ export async function collect(thread, opts = {}) {
     complete,
     invalid,
     turns: selected.length,
-    aborted: selected.some((id) => turns.get(id)?.aborted),
+    aborted: selected.some((id) => turns.get(id)?.aborted) || !!turns.get(selected.at(-1))?.failure,
+    interruptions: selected.flatMap((id, i) => {
+      const turn = turns.get(id)
+      if (!turn?.failure && !turn?.aborted) return []
+      const next = selected[i + 1]
+      const response = next && main.find((x) => x.id === next)
+      return [
+        {
+          turn: id,
+          reason: turn.failure || 'turn_aborted',
+          resumedIn: next,
+          firstResponse: response ? aggregate([response]) : undefined,
+        },
+      ]
+    }),
     start: Number.isFinite(lo) ? lo : null,
     end: complete ? hi : null,
     efforts: [...new Set(selected.map((id) => turns.get(id)?.effort || 'unknown'))],
@@ -518,6 +547,7 @@ export async function usage(engine, r, a) {
     beforeBegin: host.beforeBegin,
     afterFinish: host.afterFinish,
     hostEffectiveTokens: host.main?.effective ?? null,
+    interruptions: host.interruptions,
     publicTools: host.publicTools,
     hostVisibleCharacters: host.hostVisibleCharacters ?? null,
     visibleToolResults: host.visibleToolResults ?? 0,

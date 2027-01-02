@@ -11,7 +11,14 @@ const mutation = {
 }
 const concise = {
   verified: z
-    .array(z.strictObject({ units: arr.min(1), evidence: arr.min(1), finding: s.trim().min(12) }))
+    .array(
+      z.strictObject({
+        units: arr.min(1),
+        evidence: arr.min(1),
+        source: s.trim().min(1).optional(),
+        finding: s.trim().min(12),
+      }),
+    )
     .optional(),
   manual: z
     .array(z.strictObject({ units: arr.min(1), source: s.trim().min(1), finding: s.trim().min(12) }))
@@ -86,7 +93,7 @@ const query = {
 }
 const types: Record<string, [string, any]> = {
   begin: [
-    'Bind the host and prepare a run. For inventory use startDiscovery. Copy with prepare {mode:source_copy,destinationParent}. Supply hostThreadId only from the host.',
+    'Bind and prepare a run. Agent text is the default even with requestId. For JSON specify structured. Use startDiscovery for inventory. Copy with prepare {mode:source_copy,destinationParent}. Supply hostThreadId only from the host.',
     {
       ...mutation,
       hostThreadId: s.optional(),
@@ -194,7 +201,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   read: [
-    'Read facts by ID, original delivery, missing sections via resume_delivery, an artifact, or inspect via query.',
+    'Read facts by ID, missing sections via resume_delivery, or delivery section proof filtered by units, file or ids. Use full without filters for the original archive.',
     {
       ...run,
       phaseId: s.optional(),
@@ -244,11 +251,12 @@ const types: Record<string, [string, any]> = {
     },
   ],
   review: [
-    'Verify a gap with gap and verification, run a probe, compare failures or recheck after drift. Use only trusted checks.',
+    'Checkpoint verified units, verify gaps, run trusted probes or recheck after drift. For a harness error use replacesProbe and correction with the corrected probe.',
     {
       ...phase,
       action: z
         .enum([
+          'checkpoint',
           'recheck',
           'verify_gap',
           'probe',
@@ -261,6 +269,9 @@ const types: Record<string, [string, any]> = {
           'compare',
         ])
         .optional(),
+      ...concise,
+      replacesProbe: s.optional(),
+      correction: s.optional(),
       expect: s.optional(),
       gap: s.optional(),
       verification: obj.optional(),
@@ -272,7 +283,7 @@ const types: Record<string, [string, any]> = {
     },
   ],
   decide: [
-    'Accept with verified groups and scoped manual findings for gaps. Reject with defects to repair immediately. Resume an incomplete draft with corrections.',
+    'Include verified groups even on reject. Add source to verified findings for manual gaps. Reject with defects citing current proof, probe or failure IDs.',
     {
       ...phase,
       dispatch: arr.min(1).max(4).optional().describe('On acceptance dispatch the next ready phases.'),

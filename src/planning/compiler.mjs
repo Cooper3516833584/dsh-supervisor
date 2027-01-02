@@ -69,4 +69,4 @@ export function compile(plan, p, r) {
   ].join('\n\n')
 }
 export const inventoryBrief =
-  'Inspect the project read-only for the goal below. Report verified behavior, configuration defaults, interfaces, state, isolation, external effects, tests and entry points. Cite relative file::symbol references. Separate risks and unknowns from facts. Mark additions as Planned and runtime files as Runtime. Group supporting file lists under File inventory. No implementation, directory dumps or test runs.'
+  'Inspect the project read-only for the goal below. Report verified behavior, configuration defaults, interfaces, state, isolation, external effects, tests and entry points. Cite exact workspace-relative file::symbol references. Give each actionable fact once, including exceptions, relevant callers and test commands. Use headings by capability. Avoid repeating progress in the report. Separate risks and unknowns from facts. Mark additions as Planned and runtime files as Runtime. Put supporting file lists and routine lookups under File inventory. Keep blockers and disagreements in the main findings. No implementation, directory dumps or test runs.'

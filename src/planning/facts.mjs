@@ -39,7 +39,16 @@ export function collectFacts(updates, report, index, prior = [], affected = [], 
       delta.push(fact.id)
     }
   const seen = new Map(facts.filter((f) => f.status !== 'stale').map((f) => [f.text, f]))
-  const resolve = (text) => inventory(text, index.entries, index)
+  const inventoryIndex = {
+    ...index,
+    manifest: new Set([
+      ...Object.keys(index.entries),
+      ...(index.paths || []),
+      ...(index.unavailable || []),
+      ...(index.restricted || []),
+    ]),
+  }
+  const resolve = (text) => inventory(text, index.entries, inventoryIndex)
   let previous
   for (const [i, message] of messages.entries()) {
     let heading = ''
@@ -123,6 +132,11 @@ export function collectFacts(updates, report, index, prior = [], affected = [], 
     summary: {
       ...summary,
       planning,
+      headings: Object.fromEntries(
+        focus
+          .filter((x, i) => x.heading && x.heading !== focus[i - 1]?.heading)
+          .map((x) => [x.id, x.heading]),
+      ),
       retained: facts.length - new Set(delta).size,
       messages: messages.length,
       scope: 'References only. Check claims independently. Use facts for full sources.',

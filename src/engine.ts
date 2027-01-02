@@ -27,7 +27,7 @@ import { baselineRefs, attemptRefs, enrich, evidenceView } from './evidence.mjs'
 import { canonical, runnerKey } from './review/canonical.mjs'
 import { resolveRequest, reference, consumes } from './host/context.mjs'
 import { present } from './presentation/render.mjs'
-import { deliver, received } from './review/receipts.mjs'
+import { deliver, received, focusDelivery } from './review/receipts.mjs'
 import { mergeDraft, partialReview } from './review/drafts.mjs'
 import { approve, correction } from './review/decision.mjs'
 import { gapPlan } from './verification/cases.mjs'
@@ -93,6 +93,7 @@ export class Engine extends Events {
       runId: r.id,
       taskId: r.taskId || r.id,
       mode: r.mode,
+      view: r.view,
       revision: r.rev,
       model: r.model,
       provider: r.provider,
@@ -116,6 +117,7 @@ export class Engine extends Events {
         successor: p.successor,
         inheritedFrom: p.inheritedFrom,
         turn: p.turn,
+        canSteer: p.state === 'RUNNING' && p.turn != null && this.slots.get(p.sid)?.p === p,
         sessionId: p.sid,
         dispatchId: p.dispatch,
         steer: p.steer && { id: p.steer, admitted: p.steer === p.admitted },
@@ -240,7 +242,7 @@ export class Engine extends Events {
     this.emit(r, undefined, 'created', {}, false)
     return {
       ...this.status(r),
-      version: '2.8.0',
+      version: '2.9.0',
       fresh: true,
       taskId: r.taskId,
       prepared: copy
@@ -836,6 +838,17 @@ export class Engine extends Events {
       return this.start(r, p, 'reply', a.message)
     }
     const slot = this.slots.get(p.sid)
+    if (
+      (!slot || slot.p !== p) &&
+      a.action === 'steer' &&
+      ['VERIFYING', 'REVIEW', 'CHECK_ERROR', 'TIMEOUT'].includes(p.state)
+    )
+      return {
+        queued: false,
+        state: p.state,
+        canSteer: false,
+        next: 'Worker already finished. Collect the current delivery and submit any defect there.',
+      }
     if (!slot || slot.p !== p) throw Error('No active session')
     if (a.action === 'answer') {
       slot.dsh.answer(a.key, a.result)
@@ -890,7 +903,7 @@ export class Engine extends Events {
         'Resolve failed checks or scope violations. Explicitly acknowledge independently reproduced baseline failures with manualEvidence.',
       )
       need(
-        !(p.probes || []).some((x: Obj) => !x.ok && x.evidenceId === p.evidence),
+        !(p.probes || []).some((x: Obj) => !x.ok && !x.replacedBy && x.evidenceId === p.evidence),
         'Recheck failed probes and review new evidence before acceptance',
       )
     }
@@ -934,6 +947,7 @@ export class Engine extends Events {
     // Never inherit a finding on a defect target. Unchanged findings already
     // included by approve carry their original version, including across transfers.
     p.failedUnits = (a.defects || []).map((x: Obj) => x.unitId).filter(Boolean)
+    delete p.checkpoints
     p.unitReviews = verified
     delete p.reviewDraft
     this.emit(
@@ -1273,8 +1287,15 @@ export class Engine extends Events {
       if ((a.view || run.view) === 'full' && out.events) for (const e of out.events) this.expand(run, e)
       const target = this.phases(run).find((x: Obj) => x.id === a.phaseId)
       if (target && out.state !== 'REVIEW_INCOMPLETE') received(target, a)
+      const agentView = (a.view || run.view) === 'agent' && run.delivery?.mode !== 'full'
       for (const event of out.events || []) {
         const phase = this.phases(run).find((x: Obj) => x.id === event.phase)
+        if (
+          agentView &&
+          (name !== 'read' ||
+            (a.kind === 'resume_delivery' && !a.section && !a.units && !a.file && !a.ids))
+        )
+          focusDelivery(event)
         if (
           name !== 'read' &&
           phase &&
@@ -1287,10 +1308,36 @@ export class Engine extends Events {
             phase,
             event,
             { workspaceFingerprint: this.store.load(run.id, event.evidenceId).fingerprint },
-            (a.view || run.view) === 'agent' &&
-              run.delivery?.mode !== 'full' &&
-              run.delivery?.incrementalEvidence !== false,
+            agentView && run.delivery?.incrementalEvidence !== false,
           )
+        if (
+          phase &&
+          event.reviewId &&
+          event.reviewId === phase.reviewId &&
+          (name !== 'read' ||
+            ((!a.section || a.section === 'proof') && !a.receivedSections?.includes('proof')))
+        ) {
+          const allowed =
+            a.units &&
+            new Set(
+              event.units?.filter((u: Obj) => a.units.includes(u.id)).flatMap((u: Obj) => u.focus || []),
+            )
+          for (const [id, entry] of Object.entries<Obj>(event.proof || {})) {
+            if (
+              (allowed && !allowed.has(id)) ||
+              (a.ids && !a.ids.includes(id)) ||
+              (a.file && entry.file !== a.file)
+            )
+              continue
+            ;(phase.ledger ??= {})[id] ??= {
+              version: phase.reviewId,
+              time: Date.now(),
+              file: entry.file,
+              start: entry.line,
+              end: entry.end,
+            }
+          }
+        }
       }
       out = present(out, {
         ...a,
@@ -1342,6 +1389,7 @@ export class Engine extends Events {
       ...(name === 'begin'
         ? {
             version: out.version,
+            view: r.view,
             mode: r.mode,
             model: r.model,
             provider: r.provider,
@@ -1704,6 +1752,27 @@ export class Engine extends Events {
     }
     if (name === 'control') return this.control(r, p, a)
     if (name === 'review') {
+      need(!a.replacesProbe || a.action === 'probe', 'Use replacesProbe on a corrected probe')
+      if (a.action === 'checkpoint') {
+        need(
+          p.state === 'REVIEW' && p.evidence && p.evidence === a.evidenceId && a.reviews?.length,
+          'Use verified findings on the current delivery',
+        )
+        const v = this.store.load(r.id, p.reviewId)
+        const snapshot = this.store.load(r.id, p.evidence)
+        need(
+          snapshot.fingerprint === fingerprint(await this.scan(p, this.spec(r, p))),
+          'Workspace changed. Recheck first.',
+        )
+        const selected = approve(this.store, r, p, a, v)
+        const ids = [...new Set<string>(a.reviews.flatMap((g: Obj) => g.units))]
+        for (const id of ids) (p.checkpoints ??= {})[id] = selected[id]
+        this.emit(r, p, 'checkpoint', { reviewId: p.reviewId, units: ids, reviews: a.reviews }, false)
+        return {
+          saved: ids,
+          pending: v.units.filter((u: Obj) => u.level >= 2 && !selected[u.id]).map((u: Obj) => u.id),
+        }
+      }
       if (a.action === 'verify_gap') {
         need(p.reviewId && p.evidence === a.evidenceId && p.state === 'REVIEW', 'Use a current review')
         a = gapPlan(this.store.load(r.id, p.reviewId), a)

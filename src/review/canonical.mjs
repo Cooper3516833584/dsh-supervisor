@@ -16,6 +16,7 @@ export function ordered(xs) {
 }
 export function sourceId(value) {
   if (!value?.file || typeof value.text !== 'string') return value
+  if (value.anchor) return [value.file, value.side || 'after', value.anchor, value.text]
   const start = value.start ?? value.line
   return [value.file, start, value.end ?? start, value.side || 'after', value.text]
 }
@@ -41,4 +42,41 @@ export function disposition(reasons, previous, hash, parts) {
   )
     return 'PARTIAL_REVIEW'
   return 'INVALIDATED'
+}
+
+// Transport identity only. Approval still depends on the complete unit fingerprint.
+// Anchor an unambiguous AST statement in its enclosing definition. If surrounding
+// control flow or repeated sites make relocation uncertain, retain the line key.
+export function sourceAnchors(graph, digest) {
+  const byFile = new Map(),
+    scopes = new Map()
+  for (const d of graph.definitions.values()) {
+    if (!byFile.has(d.file)) byFile.set(d.file, [])
+    byFile.get(d.file).push(d)
+  }
+  for (const ds of byFile.values()) ds.sort((a, b) => a.end - a.line - (b.end - b.line))
+  return (file, source, line, end) => {
+    const d = byFile.get(file)?.find((d) => d.line <= line && end <= d.end)
+    if (!d || graph.duplicates.has(d.id)) return
+    if (!scopes.has(d.id)) {
+      const rows = new Map()
+      for (let i = d.line; i <= d.end; i++) {
+        const key = source[i - 1]
+        rows.set(key, rows.has(key) ? null : i)
+      }
+      scopes.set(d.id, rows)
+    }
+    if (scopes.get(d.id).get(source[line - 1]) !== line) return
+    const context = (graph.nodes.get(d.id) || [])
+      .filter((n) => n.line <= line && n.end >= end)
+      .map((n) => [n.kind, n.name, n.target, n.effectType])
+    if (!context.length && d.line !== line) return
+    return digest([
+      d.id,
+      d.kind,
+      context,
+      source.slice(Math.max(d.line - 1, line - 2), line - 1),
+      source.slice(end, Math.min(end + 1, d.end)),
+    ])
+  }
 }

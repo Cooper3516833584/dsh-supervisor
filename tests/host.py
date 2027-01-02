@@ -1,16 +1,16 @@
 """Drive the real Codex tool router with a deterministic, loopback-only Responses fixture."""
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json,os,shutil,subprocess,threading,uuid,sys,tempfile
+import re,json,os,shutil,subprocess,threading,uuid,sys,tempfile
 repo=Path(__file__).resolve().parent.parent
-temp=Path(tempfile.mkdtemp(prefix='host28-',dir=os.getenv('DSH_TEST_ROOT')))
+temp=Path(tempfile.mkdtemp(prefix='host29-',dir=os.getenv('DSH_TEST_ROOT')))
 home=temp/'codex'
 work=temp/'work'
 for d in [home,work,temp/'dsh',temp/'bench']:d.mkdir()
 (work/'hello.py').write_text('def greeting():\n    return "hello"\n')
 patch=temp/'offline.yml'
 patch.write_text(json.dumps([{'insert':[{'id':'offline-probe','name':(repo/'tests/fixture.mjs').as_posix()}]}]))
-server=os.getenv('DSH_TEST_SERVER',str(repo/'dist/server.js'))
+server=str(Path(os.getenv('DSH_TEST_SERVER',str(repo/'dist/server.js'))).resolve(strict=True))
 env={'DSH_HISTORY_DIR':str(temp/'db'),'DSH_BENCH_DIR':str(temp/'bench'),'DSH_HOME':str(temp/'dsh'),'DSH_MODEL':'mock','DSH_PROVIDER':'offline-probe','DSH_SUPERVISOR_PATCH':str(patch),'DSH_COLLECT_SEC':'90','DSH_REQUIRE_THREAD':'1','DSH_PRIMARY_RUNTIME':''}
 def dumps(x):return json.dumps(x,ensure_ascii=True)
 for i,mode in enumerate(['pure','delegated']):
@@ -36,7 +36,7 @@ def fixture():
  yield from call('storage',action='stats')
  start=yield from call('begin',view='structured',workspace=str(work),goal='Exercise the local fixture in this directory only.',complexity='simple',discovery='required')
  run['runId']=start['runId']
- assert start['version']=='2.8.0'
+ assert start['version']=='2.9.0'
  inv=yield from call('discover')
  yield from call('decide',delivery=inv['events'][0]['delivery'],decision='accept',note='Read-only inventory verified.',manualEvidence='No changes in source.',)
  plan={'requirements':[{'id':'R','text':'Check greeting'}],'phases':[{'id':'A','title':'Check greeting','steps':['ASK_FIRST. Ask a question about the fixture and report. Do not edit files.'],'examples':['greeting() returns hello'],'targets':['hello.py'],'writes':[],'requirements':['R'],'acceptance':['Read-only verification'],'manual':'Inspect greeting and run a probe.', 'verification':{'contracts':[{'id':'C01','priority':'critical','title':'Greeting','targets':['hello.py::greeting'],'invariants':['Return hello.']}] }}]}
@@ -63,26 +63,29 @@ def fixture():
  yield from call('decide',**phase,decision='accept',verified=[dict(units=[unit['id']],evidence=[probe['id']],finding='The greeting returned hello in an isolated Python test.')],note='Greeting verified',manualEvidence='Source and independent assertion matched.')
  assert (yield from call('finish',note='Verified on an isolated fixture.'))['state']=='DONE'
  assert 'measurementStatus' in (yield from call('usage'))
- start=yield from call('begin',view='structured',workspace=str(work),goal='Read hello.py only. Report its behavior.',complexity='simple',startDiscovery=True,prepare={'mode':'source_copy','destinationParent':str(temp)})
- run['runId']=start['runId']
- assert start['prepared']['files']==1 and start['events'][0]['phase']=='DISCOVERY'
- delivery=start['events'][0]['delivery']
- copied=Path(start['prepared']['workspace']).resolve()
+ start=yield from call('begin',requestId=str(uuid.uuid4()),workspace=str(work),goal='Read hello.py only. Report its behavior.',complexity='simple',startDiscovery=True,prepare={'mode':'source_copy','destinationParent':str(temp)})
+ assert isinstance(start,str) and 'DISCOVERY' in start and 'End D' in start
+ header=json.loads(start.splitlines()[0])
+ run['runId']=header['runId']
+ assert header['prepared']['files']==1
+ delivery=re.search(r'End (D\d+)',start)[1]
+ copied=Path(header['prepared']['workspace']).resolve()
  assert copied.parent==temp.resolve() and copied!=work and copied.name.startswith('work-')
  (copied/'hello.py').unlink()
  supplemental=yield from call('control',action='reconcile_preparation',delivery=delivery)
  assert (copied/'hello.py').read_bytes()==(work/'hello.py').read_bytes()
- assert supplemental['runId']==run['runId']
- delivery=supplemental['events'][0]['delivery']
+ assert isinstance(supplemental,str) and 'End D' in supplemental
+ delivery=re.search(r'End (D\d+)',supplemental)[1]
  facts=yield from call('read',delivery=delivery,kind='facts')
  assert len(facts)>0
  plan['phases'][0]['steps']=['Read hello.py and report the result without editing.']
  plan['phases'][0]['facts']=[facts[0]['id']]
  result=yield from call('plan',action='submit',discoveryReview={'delivery':delivery,'confirmed':[facts[0]['id']],'finding':'Read-only inventory and copy verified.'},plan=plan,dispatch=['A'])
- ev=result['events'][0]
+ assert isinstance(result,str) and 'End D' in result and '## contracts' in result
+ ev=(yield from call('read',kind='delivery',view='structured',delivery=re.search(r'End (D\d+)',result)[1]))['events'][0]
  assert ev['phase']=='A'
  delivery=ev['delivery']
- resume=yield from call('read',delivery=delivery,kind='resume_delivery',receivedSections=['execution'],view='agent')
+ resume=yield from call('read',delivery=delivery,kind='resume_delivery',receivedSections=['execution'])
  assert 'End '+delivery in resume and '## execution' not in resume
  data=yield from call('inspect',delivery=delivery,queries=[{'mode':m} for m in ['behavior','equivalent_paths','entrypoints','effect_sources','identity_resolution','policy_coverage','missing_assertions','changed_behavior','failure_identity']])
  assert len(data['results'])==9 and all('value' in x for x in data['results'])
@@ -90,7 +93,13 @@ def fixture():
  assert probe['ok']
  same=yield from call('review',delivery=delivery,action='probe',contract='C01',verification={'kind':'configuration_matrix','entry':'hello.greeting','cases':[{'expected':'hello'}]})
  assert same['reused'] and same['id']==probe['id']
- yield from call('decide',delivery=delivery,decision='accept',verified=[dict(units=[ev['units'][0]['id']],evidence=[probe['id']],finding='Isolated greeting invocation returned hello.')],manualEvidence='Read-only verification completed.')
+ wrong=yield from call('review',delivery=delivery,action='probe',contract='C01',verification={'kind':'python','source':'from hello import greeting\nassert greeting(1) == "hello"'})
+ assert not wrong['ok'] and wrong['signatureError']
+ fixed=yield from call('review',delivery=delivery,action='probe',contract='C01',replacesProbe=wrong['id'],correction='Fixture greeting accepts no arguments.',verification={'kind':'python','source':'from hello import greeting\nassert greeting() == "hello"'})
+ assert fixed['ok'] and fixed['replacesProbe']==wrong['id']
+ saved=yield from call('review',delivery=delivery,action='checkpoint',verified=[dict(units=[ev['units'][0]['id']],evidence=[probe['id']],finding='Isolated greeting invocation returned hello.')])
+ assert saved['saved']==[ev['units'][0]['id']]
+ yield from call('decide',delivery=delivery,decision='accept',manualEvidence='Read-only verification completed.')
  assert (yield from call('finish',summary='Completed the second run.'))['state']=='DONE'
  assert len((yield from call('usage',scope='task'))['attempts'])==1
  assert (yield from call('usage',scope='phase',phaseId='A'))['scope']=='phase'
@@ -137,9 +146,10 @@ class Handler(BaseHTTPRequestHandler):
     else:
      name,args=gen.send(value)
      last='call_'+uuid.uuid4().hex;done.append(name);print(name,flush=True)
+     assert 'dsh_'+name in tools, 'Codex did not advertise dsh_'+name+' in the tool list'
      f=tools['dsh_'+name]
      if code_mode:
-      code='// @exec: {"yield_time_ms":180000}\nconst r=await tools.'+f['name']+'('+dumps(args)+');text("RESULT="+r.content[0].text)'
+      code='// @exec: {"yield_time_ms":3700000}\nconst r=await tools.'+f['name']+'('+dumps(args)+');text("RESULT="+r.content[0].text)'
      else:item={'type':'function_call','namespace':'mcp__dsh_supervisor','name':f['name'],'arguments':dumps(args),'id':'fc_'+uuid.uuid4().hex,'call_id':last,'status':'completed'}
     if code_mode:item={'type':'custom_tool_call','namespace':'functions','name':'exec','input':code,'id':'ctc_'+uuid.uuid4().hex,'call_id':last,'status':'completed'}
    except StopIteration:
@@ -169,6 +179,7 @@ command = {dumps(shutil.which("node"))}
 args = [{dumps(server)}]
 cwd = {dumps(str(Path(server).resolve().parent.parent))}
 env_vars = ["CODEX_THREAD_ID"]
+startup_timeout_sec = 45
 tool_timeout_sec = 180
 default_tools_approval_mode = "approve"
 [mcp_servers.dsh-supervisor.env]

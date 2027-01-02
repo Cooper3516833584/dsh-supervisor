@@ -1,4 +1,4 @@
-# DSH Supervisor 2.8
+# DSH Supervisor 2.9
 
 A local stdio MCP server and English agent skill. Delegate discovery and implementation to DeepSeek Harness (DSH), supervise public milestones, then independently review each completed phase. The default route is official deepseek-flash. Use a current Node 24 installation (minimum 22.13) and an installed DSH with its SDK profile.
 
@@ -8,9 +8,16 @@ Start with dsh_begin and the absolute workspace, goal and complexity. Keep the r
 
 Use dsh_plan with action submit and dispatch. A phase accepts detailed Markdown or a structured design compiled with shared facts. Read [planning](skills/dsh-supervisor/references/planning.md) for an example. Collect the result on the dispatch call. Answer questions and resolve issues when they arise. Inspect missing evidence, submit grouped findings and attach corrections to the rejection. Failed checks never automatically grant acceptance. See [review](skills/dsh-supervisor/references/review.md).
 
-A fresh short-form run defaults to view agent. Use view structured for existing JSON clients. A begin with an explicit requestId defaults to structured for compatibility. View full on a delivery includes the complete archived public record and review. To recover from host truncation use dsh_read with kind delivery, delivery, view agent and section. The plugin imposes no character, token, line or query quota on evidence delivery. Runner timeouts, concurrency, local storage and analysis safeguards remain independent.
+A fresh short-form run defaults to view agent. Use view structured for existing JSON clients. Request IDs affect idempotency only. JSON clients upgrading from 2.8 must explicitly set view structured at begin. View full on a delivery includes the complete archived public record and review. To recover from host truncation use dsh_read with kind delivery, delivery, view agent and section. The plugin imposes no character, token, line or query quota on evidence delivery. Runner timeouts, concurrency, local storage and analysis safeguards remain independent.
 
 Use prepare with mode source_copy or specified_copy and an absolute destinationParent to create a verified working copy when requested. The manifest includes selected file hashes and exclusions. The original selected set is checked again before closing. Automatic exports use reporting.exportDirectory and a unique Markdown file outside all workspaces and history. Set verification.recordTestProgress false to disable the optional pytest journal. Use dsh_usage with scope turn after the host turn ends. Public Code Mode characters are overlapping activity measurements, separate from token counters. No benchmark-specific thresholds or savings promises are used.
+
+## New in 2.9
+
+- Current agent deliveries include actionable gaps and a source index. Read proof by unit, file or ID. Unambiguous relocated statements keep transport references independently of acceptance checks. Full records remain available.
+- Save verified groups on rejection or checkpoint the current review. Correct supported Python probe invocation errors without discarding unrelated checks. See [verification](skills/dsh-supervisor/references/verification.md).
+- Codex guidance uses long collection calls. Host telemetry separates empty waits and interrupted turns, including the first response after resumption. Usage refresh runs on demand.
+- The host test exercises explicit JSON clients and default agent delivery with a request ID, section recovery, checkpointing and probe correction.
 
 ## New in 2.8
 

@@ -82,6 +82,7 @@ try {
   await client.connect(transport)
   assert.equal((await client.listTools()).tools.length, 16)
   const init = await call('begin', {
+    view: 'structured',
     goal: 'Test a single local fixture. Do not access any other directory, network or services.',
     workspace,
     complexity: 'simple',

@@ -84,7 +84,7 @@ export async function inspect(engine, r, p, a) {
         value = review.diagnostics
           .flatMap((x) => x.cases)
           .filter((x) => !q.ids || q.ids.includes(x.failureId))
-          .map(({ id, kind, comparison }) => ({ id, kind, comparison }))
+          .map(({ id, failureId, kind, comparison }) => ({ id, failureId, kind, comparison }))
       else if (
         [
           'behavior',

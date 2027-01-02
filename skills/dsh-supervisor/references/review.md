@@ -26,3 +26,11 @@ Prefer one rejection with verified reviews and defects. Each defect needs actual
 - For a verified scope gap in a complex phase use dsh_plan with action supersede before cancelling. Require REVIEW or NEEDS_FIX, no active work, current expectedRevision, phaseId, evidenceId, and a note explaining the need. Supply phase with a new id, writes listing exact additional paths, and a complete replacement markdown covering all prior targets, extra paths, risks and regression assertions. Stay within user authorization. Resolve existing scope violations first. Dispatch the returned successor with the new revision. It inherits the original baseline, checks, acceptance criteria, dependencies, requirements and repair count. Its first delivery costs one repair unless purpose is scope_extension on a green, scope-clean REVIEW phase. Downstream work and final archive require successor acceptance. Cancellation alone never satisfies a requirement.
 - At TAKEOVER correct this phase directly. Call dsh_review again. Inspect the final revision and use dsh_decide as above. Continue delegating the remaining phases.
 - For multiple workspaces inspect the integrated result and run a final regression. If the latest accepted workspace changed, use dsh_review with reopen true and note. Finish with a summary of tested behavior and outstanding limitations.
+
+A rejection accepts verified groups alongside defects. For a scoped manual finding put source directly in the verified group. Example:
+
+~~~json
+{"delivery":"D9","decision":"reject","verified":[{"units":["U1"],"evidence":["EV1","T1"],"source":"parser.py:42","finding":"The parser rejects malformed values before any write. Both cases pass."}],"defects":[{"unit":"U2","evidence":["F123"],"actual":"A retry duplicates the write","expected":"One durable write","fix":"Check the idempotency key before committing","regression":"Exercise two identical attempts and assert one write"}]}
+~~~
+
+Use actual current IDs, including failureId from failure diagnostics. For a review spanning several interactions, dsh_review action checkpoint saves verified findings without consuming the delivery. Submit remaining findings with the final decision. A checkpoint is local to the current review. After rejection only eligible, unaffected findings survive dependency and verification checks.

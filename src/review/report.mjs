@@ -10,11 +10,15 @@ import { within } from '../checks.mjs'
 export async function measurement(engine, r, args = {}) {
   const options = { ...args, detail: 'full', scope: args.scope || 'turn' }
   const result = await usage(engine, r, options)
-  if (options.scope === 'task' && result.measurementStatus === 'FINAL')
+  if (options.scope === 'task' && result.measurementStatus === 'FINAL') {
     save(path.join(r.dir, 'task-usage.json'), result)
+    if (r.closed && !r.finalMeasurement && !args.refreshing)
+      await measurement(engine, r, { scope: 'turn', detail: 'full', refreshing: true })
+  }
   if (r.closed && result.measurementStatus === 'FINAL' && options.scope === 'turn') {
     save(path.join(r.dir, 'usage.json'), result)
-    if (r.taskId) await measurement(engine, r, { detail: 'full', scope: 'task' })
+    if (r.taskId && !args.refreshing)
+      await measurement(engine, r, { detail: 'full', scope: 'task', refreshing: true })
     r.finalMeasurement = true
     engine.store.save(r)
   }
@@ -49,6 +53,7 @@ export function report(engine, r, lang = 'en', include) {
         'starting',
         'review_ready',
         'decision',
+        'checkpoint',
         'superseded',
         'probe',
         'interrupted',
@@ -107,7 +112,7 @@ export function report(engine, r, lang = 'en', include) {
         if (!v.ok) issues.push(label + v.key + ' ' + (v.issue || 'failure'))
       }
       if (e.outside.length) issues.push(label + 'scope ' + e.outside.join(', '))
-    } else if (kind === 'decision') {
+    } else if (kind === 'decision' || kind === 'checkpoint') {
       for (const defect of event.defects || [])
         repairs.push(
           label +
@@ -117,7 +122,9 @@ export function report(engine, r, lang = 'en', include) {
                 .join(' · '),
             ),
         )
-      checks.push(label + event.decision + ' ' + scrub(event.note))
+      checks.push(
+        kind === 'checkpoint' ? label + 'CHECKPOINT' : label + event.decision + ' ' + scrub(event.note),
+      )
       for (const group of event.reviews || [])
         checks.push(
           '  - ' +
@@ -142,6 +149,7 @@ export function report(engine, r, lang = 'en', include) {
       if (event.decision === 'reject') issues.push(label + 'REPAIR_REQUIRED ' + scrub(event.note))
     } else if (kind === 'probe') {
       checks.push(label + event.id + ' ' + (event.ok ? 'PASS' : 'FAIL'))
+      if (event.ok && event.replacesProbe) checks.push(label + 'REPLACED ' + event.replacesProbe)
       if (!event.ok) issues.push(label + 'PROBE_FAILED ' + event.id)
     } else if (
       [

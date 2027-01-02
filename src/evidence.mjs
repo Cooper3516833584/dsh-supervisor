@@ -145,7 +145,7 @@ export async function enrich(store, r, p, spec, e) {
     const { facts, summary } = collectFacts(
       store.publicUpdates(r.id, p.id, p.dispatch),
       store.load(r.id, p.report),
-      index,
+      { ...index, paths: Object.keys(after) },
       previous,
       p.affected,
       spec.cwd,
@@ -184,9 +184,12 @@ export async function enrich(store, r, p, spec, e) {
     }
   }
   p.commands = []
+  delete p.checkpoints
   p.probes = []
   p.ledger = {}
-  for (const id of Object.keys(packet.proof)) p.ledger[id] = { version: p.reviewId, time: Date.now() }
+  // Transport records only the excerpts actually returned to the client.
+  if (r.view !== 'agent' || r.delivery?.mode === 'full')
+    for (const id of Object.keys(packet.proof)) p.ledger[id] = { version: p.reviewId, time: Date.now() }
   return {
     ...packet,
     reviewId: e.reviewId,
